@@ -9,8 +9,8 @@ mkDerivation {
   version = "0.4.0";
   src = fetchgit {
     url = "https://github.com/awakesecurity/gRPC-haskell.git";
-    sha256 = "1ix9lj4fj3qwq3yd91nlkbvkw26h4l32cmhh0887lkh76gv51akq";
-    rev = "e5d065bc2a2c14e2c48a9132ba1203b8ad3b073c";
+    sha256 = "12s9ngm83wix7jmp430fmfi2ns6477zcqarwxaahf6hb804pwrvd";
+    rev = "6bea2383b3c5c1fa7fdd7f728e7451314f4cd2f7";
     fetchSubmodules = true;
   };
   isLibrary = true;

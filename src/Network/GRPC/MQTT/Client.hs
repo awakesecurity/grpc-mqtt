@@ -34,6 +34,7 @@ where
 import Control.Exception
   ( bracket,
     bracket_,
+    finally,
     handle,
     onException,
     throwIO,
@@ -220,15 +221,17 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
 
       -- Subscribe to response topic
       withSubscription mqttClient [toFilter responseTopic] $ do
-        -- Process request
-        timeoutGRPC timeout do
+        -- Process request. Heartbeats start before the request is published so
+        -- that the remote client's watchdog does not expire during a slow
+        -- (e.g. large or rate-limited) upload.
+        timeoutGRPC timeout . withControlSignals (publishControl controlTopic) $ do
           Request.makeRequestSender
             packetSizeLimit
             publishRateLimit
             publish
             (Message.toWireEncoded encodeOptions <$> Request.fromMQTTRequest options request)
 
-          withControlSignals (publishControl controlTopic) . exceptToResult $ do
+          exceptToResult $ do
             case request of
               -- Unary Requests
               MQTTNormalRequest{} ->
@@ -363,7 +366,7 @@ withControlSignals publishControlMsg =
 --
 -- @since 1.0.0
 connectMQTTGRPC :: MonadIO io => Logger -> MQTTGRPCConfig -> io MQTTGRPCClient
-connectMQTTGRPC logger cfg = do
+connectMQTTGRPC logger cfg = liftIO do
   queues <- newIORef (Map.empty @Topic @(TOrderedQueue ByteString))
   uuid <- Nonce.new
 
@@ -380,12 +383,19 @@ connectMQTTGRPC logger cfg = do
               let index = readIndexFromProperties props
               atomically $ writeTOrderedQueue chan (Sequenced index (toStrict msg))
 
-  conn <- connectMQTT cfg{_msgCB = clientCallback}
+  -- 'Nonce.new' may hold an open file descriptor (e.g. @/dev/urandom@ on
+  -- macOS), so it must be released if connecting fails.
+  conn <- connectMQTT cfg{_msgCB = clientCallback} `onException` Nonce.delete uuid
 
   pure (MQTTGRPCClient conn queues uuid logger (fromIntegral (mqttMsgSizeLimit cfg)) (mqttPublishRateLimit cfg))
 
+-- | Disconnects from the MQTT broker and releases the client's resources. Call
+-- this exactly once per client, and do not use the client afterwards.
+--
+-- @since 1.0.0
 disconnectMQTTGRPC :: MonadIO io => MQTTGRPCClient -> io ()
-disconnectMQTTGRPC client = liftIO (normalDisconnect (mqttClient client))
+disconnectMQTTGRPC client =
+  liftIO (normalDisconnect (mqttClient client) `finally` Nonce.delete (rng client))
 
 -- | Wraps a 'MQTTResult' computation in a 'Just' if it's result is avaliable
 -- before the timeout period, given in unit seconds. In the case that the

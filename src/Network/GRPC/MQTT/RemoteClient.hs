@@ -25,10 +25,9 @@ import Control.Concurrent.Async qualified as Async
 import Control.Concurrent.TOrderedQueue
   ( Sequenced (..),
     TOrderedQueue,
-    writeTOrderedQueue,
   )
 
-import Control.Exception (bracket, throwIO)
+import Control.Exception (bracket, finally, throwIO)
 import Control.Exception.Safe (handleAny)
 
 import Control.Monad.Except (MonadError, throwError)
@@ -59,9 +58,6 @@ import Relude hiding (reader)
 import UnliftIO.Async (concurrently_)
 
 ---------------------------------------------------------------------------------
-
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
 
 import Network.GRPC.HighLevel.Extra (wireEncodeMetadataMap)
 
@@ -98,11 +94,17 @@ import Network.GRPC.MQTT.RemoteClient.Session
         cfgPublisher,
         cfgRateLimit
       ),
-    SessionHandle (hdlHeartbeat, hdlRqtQueue, hdlThread),
+    SessionEntry (SessionClosed, SessionLive),
+    SessionHandle (hdlHeartbeat, hdlRqtQueue),
     SessionTopic (topicBase, topicSid),
+    Sessions,
     askMethod,
     askMethodTopic,
+    cancelSessionHandle,
+    closeSessions,
     fromRqtTopic,
+    lookupSession,
+    newSessionsIO,
     newWatchdogIO,
     runSessionIO,
     withSession,
@@ -121,7 +123,8 @@ import Proto.Mqtt qualified as Proto
 
 ---------------------------------------------------------------------------------
 
--- | Run a client that handles incoming GRPC requests.
+-- | Run a client that handles incoming GRPC requests. Requires the threaded
+-- RTS (@-threaded@).
 runRemoteClient ::
   -- | Logger for the client
   RemoteClientLogger ->
@@ -136,7 +139,8 @@ runRemoteClient = runRemoteClientWithConnect connectMQTT normalDisconnect
 
 -- | Run a client that handles incoming GRPC requests. Unlike
 -- 'runRemoteClient', the caller can supply custom MQTT client
--- initializer and finalizer functions.
+-- initializer and finalizer functions. Requires the threaded RTS
+-- (@-threaded@).
 runRemoteClientWithConnect ::
   -- | Initialize an MQTT client
   (MQTTGRPCConfig -> IO MQTTClient) ->
@@ -152,30 +156,35 @@ runRemoteClientWithConnect ::
   MethodMap ->
   IO ()
 runRemoteClientWithConnect connect disconnect rcLogger@RemoteClientLogger{logger} cfg baseTopic methods = do
-  sessions <- TMap.emptyIO
-  handleConnect sessions \client -> do
-    subRemoteClient client baseTopic
-    waitForClient client
+  sessions <- newSessionsIO
+  -- Sessions are cancelled (which also cancels their in-flight gRPC calls) and
+  -- awaited before returning, so none outlive the caller's gRPC client.
+  handleConnect sessions (\client -> subRemoteClient client baseTopic >> waitForClient client)
+    `finally` closeSessions sessions
   where
-    handleConnect :: TMap Topic SessionHandle -> (MQTTClient -> IO ()) -> IO ()
+    handleConnect :: Sessions -> (MQTTClient -> IO ()) -> IO ()
     handleConnect sessions =
       let cfgGateway :: MQTTGRPCConfig
           cfgGateway = cfg{_msgCB = handleGateway sessions}
        in bracket (connect cfgGateway) disconnect
 
-    handleGateway :: TMap Topic SessionHandle -> MessageCallback
+    handleGateway :: Sessions -> MessageCallback
     handleGateway sessions =
       SimpleCallback \client topic msg props -> do
         handleAny handleError do
           case fromRqtTopic baseTopic topic of
             Nothing -> case stripPrefix (Topic.split baseTopic) (Topic.split topic) of
               Just ["grpc", "session", sessionId, "control"] ->
-                atomically (TMap.lookup sessionId sessions) >>= \case
+                lookupSession sessionId sessions >>= \case
                   Nothing ->
                     let logmsg :: Text
                         logmsg = "Recieved control for non-existent session: " <> Topic.unTopic sessionId
                      in Logger.logErr logger logmsg
-                  Just sessionHandle -> do
+                  Just SessionClosed{} ->
+                    let logmsg :: Text
+                        logmsg = "Ignoring control for finished session: " <> Topic.unTopic sessionId
+                     in Logger.logDebug logger logmsg
+                  Just (SessionLive sessionHandle) -> do
                     handleControlMessage (Session.useSessionId sessionId rcLogger) sessionHandle msg
               _ ->
                 -- TODO: FIXME: handle parse errors with a RemoteError response along
@@ -192,16 +201,10 @@ runRemoteClientWithConnect connect disconnect rcLogger@RemoteClientLogger{logger
                 publisher <- mkSequencedPublish client responseTopic
                 let config = SessionConfig sessions (Session.useSessionId sessionKey rcLogger) topics msglim rateLimit methods publisher
 
-                sessionHandle <- atomically (TMap.lookup sessionKey sessions)
-
                 let index = readIndexFromProperties props
                 let session :: Session ()
-                    session = case sessionHandle of
-                      Just handle -> liftIO do
-                        atomically (writeTOrderedQueue (hdlRqtQueue handle) (Sequenced index (toStrict msg)))
-                      Nothing -> withSession \handle -> liftIO do
-                        atomically (writeTOrderedQueue (hdlRqtQueue handle) (Sequenced index (toStrict msg)))
-                        handleNewSession config handle
+                    session = withSession (Sequenced index (toStrict msg)) \handle ->
+                      liftIO (handleNewSession config handle)
                  in runSessionIO session config
 
     handleError :: SomeException -> IO ()
@@ -241,7 +244,7 @@ handleControlMessage RemoteClientLogger{logger} handle msg =
    in case result of
         Right AuxMessageTerminate -> do
           Logger.logInfo logger "Received terminate message"
-          Async.cancel (hdlThread handle)
+          cancelSessionHandle handle
         Right AuxMessageAlive -> do
           Logger.logDebug logger "Received heartbeat message"
           atomically do

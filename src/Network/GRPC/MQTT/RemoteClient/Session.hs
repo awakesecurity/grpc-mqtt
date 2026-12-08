@@ -1,7 +1,6 @@
 {-# LANGUAGE BlockArguments #-}
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE RecursiveDo #-}
 {-# LANGUAGE StandaloneKindSignatures #-}
 
 -- |
@@ -40,6 +39,13 @@ module Network.GRPC.MQTT.RemoteClient.Session
     askRequestFilter,
     askControlFilter,
 
+    -- * Session Registry
+    Sessions,
+    SessionEntry (SessionLive, SessionClosed),
+    newSessionsIO,
+    lookupSession,
+    closeSessions,
+
     -- * Session Handles
     SessionHandle
       ( SessionHandle,
@@ -47,6 +53,7 @@ module Network.GRPC.MQTT.RemoteClient.Session
         hdlRqtQueue,
         hdlHeartbeat
       ),
+    cancelSessionHandle,
 
     -- ** Session Watchdog
     newWatchdogIO,
@@ -62,9 +69,6 @@ module Network.GRPC.MQTT.RemoteClient.Session
         cfgMethods,
         cfgPublisher
       ),
-    insertSessionM,
-    lookupSessionM,
-    deleteSessionM,
 
     -- * Session Topics
     SessionTopic
@@ -85,18 +89,23 @@ where
 import Control.Concurrent.Async (Async)
 import Control.Concurrent.Async qualified as Async
 
+import Control.Exception (mask_)
+
 import Control.Monad.IO.Unlift (MonadUnliftIO, withRunInIO)
 
 import Data.Time.Clock (NominalDiffTime)
 
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (stripPrefix)
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
+
+import GHC.Clock (getMonotonicTime)
 
 import Network.MQTT.Topic (Filter, Topic (unTopic))
 import Network.MQTT.Topic qualified as Topic
 
-import UnliftIO.Exception (finally)
+import UnliftIO.Exception (finally, handleAny)
 
 import Relude
 
@@ -104,15 +113,14 @@ import System.Timeout qualified as System
 
 ----------------------------------------------------------------------------------
 
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
-
 import Control.Concurrent.TOrderedQueue
-  ( TOrderedQueue,
-    newTOrderedQueueIO,
+  ( Sequenced,
+    TOrderedQueue,
+    newTOrderedQueue,
+    writeTOrderedQueue,
   )
 
-import Network.GRPC.MQTT.Core (Publisher)
+import Network.GRPC.MQTT.Core (Publisher, heartbeatPeriodSeconds)
 import Network.GRPC.MQTT.Logging (Logger (..), RemoteClientLogger (..))
 import Network.GRPC.MQTT.Logging qualified as Logging
 import Network.GRPC.MQTT.Message (Request)
@@ -139,56 +147,99 @@ newtype Session a = Session
 runSessionIO :: Session a -> SessionConfig -> IO a
 runSessionIO session = runReaderT (unSession session)
 
--- | Lexically scoped session handler.
+-- | Routes a request packet to the ambient session (identified by the session id
+-- in 'cfgTopics'), starting the session if necessary.
 --
---   * If the ambient session id is not a member of the sessions map, a new
---     'SessionHandle' is created, assigned to the session id, and provided to
---     the inner function.
+--   * If the session is running, the packet is written to its request queue.
 --
---   * If the ambient session id already has an associated 'SessionHandle', then
---     that session handle is provided to the inner function.
+--   * If the session id is unknown, a new 'SessionHandle' is registered, the
+--     packet is written to its request queue, and the inner function is run
+--     with the handle on a new thread. When the inner function finishes, the
+--     session is replaced by a tombstone (see 'SessionClosed').
 --
--- The 'SessionHandle' created by 'withSession' is freed from the sessions map
--- after the inner function's timeout period expires or yields a result.
+--   * If the session has finished, or the registry has been closed by
+--     'closeSessions', the packet is dropped.
+--
+-- Looking up, registering and writing the packet happen in one transaction, so
+-- concurrent packets for a new session always start exactly one session.
 --
 -- @since 1.0.0
-withSession :: (SessionHandle -> Session ()) -> Session ()
-withSession k = do
+withSession :: Sequenced ByteString -> (SessionHandle -> Session ()) -> Session ()
+withSession packet k = do
   config <- ask
-  let sessionKey = topicSid (cfgTopics config)
-  withRunInIO \runIO -> do
-    rec handle <- newSessionHandleIO thread
-        thread <- Async.async $ runIO do
-          insertSessionM sessionKey handle
-          finally (k handle) (deleteSessionM sessionKey)
-    pure ()
+  let sid = topicSid (cfgTopics config)
+  let sessions = cfgSessions config
+  route <- withRunInIO \runIO -> do
+    now <- getMonotonicTime
+    -- Masked so that a session can't be registered without its thread being
+    -- spawned and recorded in 'hdlThread'.
+    mask_ do
+      result <- atomically (routePacket now sid packet sessions)
+      case result of
+        RouteCreated handle -> do
+          thread <- Async.asyncWithUnmask \unmask ->
+            unmask (runIO (runSession handle)) `finally` closeSession sid sessions
+          atomically (putTMVar (hdlThread handle) thread)
+        _ -> pure ()
+      pure result
+  case route of
+    RouteDroppedFinished -> logDebug "session" "dropped request packet for finished session"
+    RouteDroppedShutdown -> logDebug "session" "dropped request packet during shutdown"
+    _ -> pure ()
+  where
+    runSession :: SessionHandle -> Session ()
+    runSession handle =
+      handleAny
+        (logError "session terminated with exception" . toText . displayException)
+        (k handle)
 
--- | Querys the ambient sessions map for session with the given session id
--- 'Topic'.
---
--- @since 1.0.0
-lookupSessionM :: Topic -> Session (Maybe SessionHandle)
-lookupSessionM sid = do
-  sessions <- asks cfgSessions
-  liftIO (atomically (TMap.lookup sid sessions))
+-- | Result of routing a request packet with 'routePacket'.
+data Route
+  = RouteDelivered
+  | RouteCreated SessionHandle
+  | RouteDroppedFinished
+  | RouteDroppedShutdown
 
--- | Registers a new 'SessionHandle' with the given session id 'Topic' with the
--- ambient sessions map.
---
--- @since 1.0.0
-insertSessionM :: Topic -> SessionHandle -> Session ()
-insertSessionM sid handle = do
-  sessions <- asks cfgSessions
-  liftIO (atomically (TMap.insert sid handle sessions))
+-- | Delivers a request packet to the session with the given id, registering a
+-- new session if the id is unknown and the registry is open.
+routePacket :: Double -> Topic -> Sequenced ByteString -> Sessions -> STM Route
+routePacket now sid packet Sessions{sessionsMap, sessionsOpen} = do
+  entries <- readTVar sessionsMap
+  case Map.lookup sid entries of
+    Just (SessionLive handle) -> do
+      writeTOrderedQueue (hdlRqtQueue handle) packet
+      pure RouteDelivered
+    Just SessionClosed{} -> do
+      writeTVar sessionsMap (Map.insert sid (SessionClosed (now + tombstonePeriod)) entries)
+      pure RouteDroppedFinished
+    Nothing -> do
+      open <- readTVar sessionsOpen
+      if not open
+        then pure RouteDroppedShutdown
+        else do
+          handle <- newSessionHandle
+          writeTOrderedQueue (hdlRqtQueue handle) packet
+          writeTVar sessionsMap (Map.insert sid (SessionLive handle) (pruneTombstones now entries))
+          pure (RouteCreated handle)
 
--- | Frees the 'SessionHandle' with the given session id 'Topic' from the ambient
--- sessions map, if one exists.
---
--- @since 1.0.0
-deleteSessionM :: Topic -> Session ()
-deleteSessionM sid = do
-  sessions <- asks cfgSessions
-  liftIO (atomically (TMap.delete sid sessions))
+-- | Replaces a finished session with a tombstone.
+closeSession :: Topic -> Sessions -> IO ()
+closeSession sid Sessions{sessionsMap} = do
+  now <- getMonotonicTime
+  atomically (modifyTVar' sessionsMap (Map.insert sid (SessionClosed (now + tombstonePeriod))))
+
+-- | Removes tombstones that have expired at the given time.
+pruneTombstones :: Double -> Map Topic SessionEntry -> Map Topic SessionEntry
+pruneTombstones now =
+  Map.filter \case
+    SessionLive _ -> True
+    SessionClosed expiry -> now < expiry
+
+-- | How long, in seconds, a tombstone outlives the last message received for
+-- its session. This matches the remote client's session watchdog period: a
+-- client that is still running sends a heartbeat at least this often.
+tombstonePeriod :: Double
+tombstonePeriod = realToFrac (3 * heartbeatPeriodSeconds)
 
 -- Session - Logging ------------------------------------------------------------
 
@@ -313,25 +364,90 @@ askControlFilter = Topic.makeControlFilter <$> asks (topicBase . cfgTopics)
 askRequestFilter :: Session Filter
 askRequestFilter = Topic.makeRequestFilter <$> asks (topicBase . cfgTopics)
 
+-- Sessions ---------------------------------------------------------------------
+
+-- | Registry of a remote client's sessions, keyed by session id.
+--
+-- @since 1.0.0
+data Sessions = Sessions
+  { sessionsMap :: TVar (Map Topic SessionEntry)
+  , -- | 'False' once 'closeSessions' has run; no new sessions are started.
+    sessionsOpen :: TVar Bool
+  }
+
+-- | A session registered in 'Sessions'.
+--
+-- @since 1.0.0
+data SessionEntry
+  = -- | A running session.
+    SessionLive SessionHandle
+  | -- | A tombstone for a finished session, which expires at the given
+    -- 'getMonotonicTime'. Messages that arrive for a finished session (late
+    -- packets, heartbeats, or duplicate deliveries) are dropped rather than
+    -- starting a new session. Each such message pushes the expiry back.
+    SessionClosed {-# UNPACK #-} !Double
+
+-- | Creates an empty, open session registry.
+--
+-- @since 1.0.0
+newSessionsIO :: IO Sessions
+newSessionsIO = Sessions <$> newTVarIO Map.empty <*> newTVarIO True
+
+-- | Looks up the session with the given id. If the session has finished, its
+-- tombstone's expiry is pushed back.
+--
+-- @since 1.0.0
+lookupSession :: Topic -> Sessions -> IO (Maybe SessionEntry)
+lookupSession sid Sessions{sessionsMap} = do
+  now <- getMonotonicTime
+  atomically do
+    entries <- readTVar sessionsMap
+    case Map.lookup sid entries of
+      Just SessionClosed{} -> do
+        let entry = SessionClosed (now + tombstonePeriod)
+        writeTVar sessionsMap (Map.insert sid entry entries)
+        pure (Just entry)
+      result -> pure result
+
+-- | Stops new sessions from starting, then cancels every running session and
+-- waits for each to finish.
+--
+-- @since 1.0.0
+closeSessions :: Sessions -> IO ()
+closeSessions Sessions{sessionsMap, sessionsOpen} = do
+  handles <- atomically do
+    writeTVar sessionsOpen False
+    entries <- readTVar sessionsMap
+    pure [handle | SessionLive handle <- Map.elems entries]
+  Async.mapConcurrently_ cancelSessionHandle handles
+
 -- SessionHandle ----------------------------------------------------------------
 
--- | TODO
+-- | A running session.
 --
 -- @since 1.0.0
 data SessionHandle = SessionHandle
-  { hdlThread :: Async ()
+  { -- | The session's thread. Filled immediately after the session is
+    -- registered.
+    hdlThread :: TMVar (Async ())
   , hdlRqtQueue :: TOrderedQueue ByteString
   , hdlHeartbeat :: TMVar ()
   }
 
--- | Constructs a 'SessionHandle' monitoring from a request handler thread.
+-- | Constructs a 'SessionHandle' whose thread has not yet been spawned.
+newSessionHandle :: STM SessionHandle
+newSessionHandle =
+  SessionHandle
+    <$> newEmptyTMVar
+    <*> newTOrderedQueue
+    <*> newTMVar ()
+
+-- | Cancels the session's thread and waits for it to finish.
 --
 -- @since 1.0.0
-newSessionHandleIO :: Async () -> IO SessionHandle
-newSessionHandleIO thread = do
-  SessionHandle thread
-    <$> newTOrderedQueueIO
-    <*> newTMVarIO ()
+cancelSessionHandle :: SessionHandle -> IO ()
+cancelSessionHandle handle =
+  Async.cancel =<< atomically (readTMVar (hdlThread handle))
 
 -- | TODO
 --
@@ -358,7 +474,7 @@ newWatchdogIO period'sec var = do
 --
 -- @since 1.0.0
 data SessionConfig = SessionConfig
-  { cfgSessions :: TMap Topic SessionHandle
+  { cfgSessions :: Sessions
   , cfgLogger :: RemoteClientLogger
   , cfgTopics :: {-# UNPACK #-} !SessionTopic
   , cfgMsgSize :: {-# UNPACK #-} !Word32

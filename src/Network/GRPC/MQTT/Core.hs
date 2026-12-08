@@ -29,7 +29,8 @@ where
 
 import Control.Concurrent.TOrderedQueue (SequenceId (SequenceId, Unordered))
 
-import Control.Exception (bracket_, throw)
+import Control.Exception (bracket_, onException, throw)
+import Control.Exception.Safe (tryAny)
 
 import Data.Conduit.Network (AppData, appSink, appSource)
 import Data.Conduit.Network.TLS
@@ -198,11 +199,19 @@ subscribeOrThrow client topics = do
         <> "Reason: "
         <> show subErr
 
+-- | Subscribes to the given filters for the duration of the action, then
+-- unsubscribes.
+--
+-- If the calling thread is interrupted while waiting for the broker to
+-- acknowledge the subscription, the broker may still subscribe, so the
+-- filters are unsubscribed in that case too.
 withSubscription :: MQTTClient -> [Filter] -> IO a -> IO a
 withSubscription client topics =
-  bracket_
-    (subscribeOrThrow client topics)
-    (unsubscribe client topics [])
+  bracket_ (subscribeOrThrow client topics `onException` cleanup) unsubscribe'
+  where
+    unsubscribe' = unsubscribe client topics []
+    -- Errors are dropped so that the original exception is the one rethrown.
+    cleanup = tryAny unsubscribe'
 
 -- | A type synonym representing a simplified function for publishing MQTT messages
 type Publisher = ByteString -> IO ()

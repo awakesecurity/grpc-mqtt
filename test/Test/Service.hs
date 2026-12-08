@@ -11,13 +11,13 @@ where
 
 import Test.Tasty (TestTree, after, testGroup)
 import Test.Tasty qualified as Test
-import Test.Tasty.HUnit (assertFailure, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, (@?=))
 
 --------------------------------------------------------------------------------
 
 import Control.Concurrent.Async (Async)
 import Control.Concurrent.Async qualified as Async
-import Control.Exception (throwIO, try)
+import Control.Exception (bracket, throwIO, try)
 
 import Data.Sequence qualified as Seq
 import GHC.IO.Exception (userError)
@@ -38,9 +38,18 @@ import Network.GRPC.HighLevel.Generated
   )
 import Network.GRPC.Unsafe qualified as GRPC.Unsafe
 
-import Network.MQTT.Client (QoS (QoS1), publishq)
+import Network.MQTT.Client
+  ( MessageCallback (OrderedCallback),
+    QoS (QoS1),
+    normalDisconnect,
+    publishq,
+  )
+import Network.MQTT.Topic (toFilter)
 
 import Relude hiding (reader)
+
+import System.Directory (listDirectory)
+import System.Timeout qualified as System (timeout)
 
 import Turtle (NominalDiffTime, sleep)
 
@@ -54,7 +63,12 @@ import Test.Suite.Fixture qualified as Suite
 
 import Network.GRPC.MQTT.Client (MQTTGRPCClient, withMQTTGRPCClient)
 import Network.GRPC.MQTT.Client qualified as GRPC.MQTT.Client
-import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..))
+import Network.GRPC.MQTT.Core
+  ( MQTTGRPCConfig (..),
+    connectMQTT,
+    subscribeOrThrow,
+    withSubscription,
+  )
 import Network.GRPC.MQTT.Logging (Logger (Logger), RemoteClientLogger (logger), defaultRemoteClientLogger)
 import Network.GRPC.MQTT.Logging qualified as GRPC.MQTT.Logging
 import Network.GRPC.MQTT.RemoteClient (runRemoteClient)
@@ -100,6 +114,7 @@ tests =
     , after Test.AllSucceed "ClientStream" testTreeServerStream
     , after Test.AllSucceed "ServerStream" testTreeBiDiStream
     , after Test.AllSucceed "BiDiStream" testTreeErrors
+    , after Test.AllSucceed "Test.Service.Errors" testTreeResources
     ]
 
 withTestService :: (Async () -> IO a) -> Fixture a
@@ -161,9 +176,6 @@ testCallLongBytes = do
           -- For uniquely identifying requests to the server.
           uuid <- UUID.nextRandom
 
-          -- NB: 2022-08-02 we discovered a bug with concurrent client
-          -- requests that send responses which, when sent back by the
-          -- server trigger a GRPCIOTimeout error in some of the clients.
           let msg = Message.OneInt 64
           let rqt = GRPC.MQTT.MQTTNormalRequest msg 300 (GRPC.Client.MetadataMap (Map.fromList [("rqt-uuid", [UUID.toASCIIBytes uuid])]))
 
@@ -441,6 +453,108 @@ testResponseQueueCleanup = do
     whenRight_ result \_ -> assertFailure "expected the stream handler to throw"
     queues1 <- readIORef (GRPC.MQTT.Client.responseQueues client)
     Map.keys queues1 @?= []
+
+--------------------------------------------------------------------------------
+
+testTreeResources :: TestTree
+testTreeResources =
+  testGroup
+    "Test.Service.Resources"
+    [ Suite.testFixture "Test.Service.Resources.ClientFds" testClientReleasesFds
+    , after
+        Test.AllSucceed
+        "Test.Service.Resources.ClientFds"
+        (Suite.testFixture "Test.Service.Resources.SlowUpload" testSlowUpload)
+    , after
+        Test.AllSucceed
+        "Test.Service.Resources.ClientFds"
+        (Suite.testFixture "Test.Service.Resources.SubscriptionCleanup" testSubscriptionCleanup)
+    ]
+
+-- | Disconnecting a client releases its file descriptors. On systems without
+-- @getrandom@ (e.g. macOS), each client's session id generator holds an open
+-- @/dev/urandom@ descriptor.
+testClientReleasesFds :: Fixture ()
+testClientReleasesFds = do
+  clientConfig <- Suite.askClientConfigMQTT
+  liftIO do
+    -- Warm up, so that descriptors opened once per process aren't counted.
+    withMQTTGRPCClient logger clientConfig \_ -> pure ()
+    before <- countOpenFds
+    replicateM_ 50 (withMQTTGRPCClient logger clientConfig \_ -> pure ())
+    after' <- countOpenFds
+    assertBool
+      ("open file descriptors grew from " <> show before <> " to " <> show after')
+      (after' - before < 25)
+  where
+    logger :: Logger
+    logger = Logger print GRPC.MQTT.Logging.Silent
+
+    countOpenFds :: IO Int
+    countOpenFds = length <$> listDirectory "/dev/fd"
+
+-- | A request whose upload takes longer than the remote client's session
+-- watchdog period (30s) still succeeds, because the client sends heartbeats
+-- while it uploads.
+testSlowUpload :: Fixture ()
+testSlowUpload = do
+  configGRPC <- Suite.askConfigClientGRPC
+  remoteConfig <- Suite.askRemoteConfigMQTT
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+  buffer <- liftIO $ newIORef Seq.empty
+
+  -- About ten 16kB packets published at 4kB/s, so the upload takes ~40s.
+  let slowConfig = clientConfig{mqttMsgSizeLimit = 16_000, mqttPublishRateLimit = Just 4_000}
+  let name = toLText $ take 160_000 (cycle "Alice")
+  let rqt = MQTTReaderRequest (Message.StreamRequest name 1) 120 mempty (serverStreamHandler buffer)
+
+  rsp <- withTestService \_ -> do
+    withGRPCClient configGRPC \grpcClient -> do
+      methods <- testServiceRemoteClientMethodMap grpcClient
+      Async.withAsync (runRemoteClient rcLogger remoteConfig baseTopic methods) \_ -> do
+        sleep remoteClientWaitSecs
+        withMQTTGRPCClient logger slowConfig \client ->
+          testServiceServerStreamCall (testServiceMqttClient client baseTopic) rqt
+
+  let expected :: Seq StreamReply
+      expected = Seq.singleton (Message.StreamReply (name <> show (1 :: Int)))
+   in checkServerStreamResponse rsp expected buffer
+  where
+    logger :: Logger
+    logger = Logger print GRPC.MQTT.Logging.Silent
+
+    rcLogger :: RemoteClientLogger
+    rcLogger = defaultRemoteClientLogger{logger = logger}
+
+-- | Interrupting 'withSubscription' while it subscribes doesn't leave the
+-- subscription on the broker.
+testSubscriptionCleanup :: Fixture ()
+testSubscriptionCleanup = do
+  config <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+  liftIO do
+    leaked <- newIORef (0 :: Int)
+    sentinelSeen <- newEmptyMVar
+    let prefix = baseTopic <> "subscription-cleanup"
+        sentinel = prefix <> "sentinel"
+        topics = [prefix <> show i | i <- [1 .. 1000 :: Int]]
+        -- Ordered, so every earlier delivery is counted before the sentinel's.
+        callback = OrderedCallback \_ topic _ _ ->
+          if topic == sentinel
+            then void (tryPutMVar sentinelSeen ())
+            else atomicModifyIORef' leaked \n -> (n + 1, ())
+        cfg = config{_connID = "Test.SubscriptionCleanup", _msgCB = callback}
+    bracket (connectMQTT cfg) normalDisconnect \client -> do
+      -- Interrupt at varying points, many of them while waiting for the SUBACK.
+      for_ (zip [1 :: Int ..] topics) \(i, topic) ->
+        System.timeout (i `mod` 400) (withSubscription client [toFilter topic] pass)
+      subscribeOrThrow client [toFilter sentinel]
+      for_ topics \topic -> publishq client topic "x" False QoS1 []
+      publishq client sentinel "x" False QoS1 []
+      System.timeout 5_000_000 (takeMVar sentinelSeen) >>= (@?= Just ())
+      n <- readIORef leaked
+      assertBool ("subscriptions left on the broker: " <> show n) (n == 0)
 
 --------------------------------------------------------------------------------
 

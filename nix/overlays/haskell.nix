@@ -4,22 +4,18 @@ final: prev: {
   haskell = prev.haskell // {
     packages = prev.haskell.packages // {
       "${ghc}" = prev.haskell.packages."${ghc}".override (old: {
-        overrides = prev.lib.fold prev.lib.composeExtensions (old.overrides or (_: _: { })) [
+        overrides = prev.lib.foldr prev.lib.composeExtensions (old.overrides or (_: _: { })) [
           (hfinal: hprev: {
-            # Too tight bounds to support GHC 9.10
-            # See: https://github.com/dustin/mqtt-hs/issues/52
-            net-mqtt = final.lib.pipe hprev.net-mqtt [
-              final.haskell.lib.unmarkBroken
-              final.haskell.lib.doJailbreak
-            ];
-
-            # GHC 9.12 support
-            pqueue = final.haskell.lib.doJailbreak hprev.pqueue;
+            # The test suite needs a running mosquitto broker.
+            mqtt-haskell = final.haskell.lib.dontCheck (hfinal.callPackage ../packages/mqtt-haskell.nix { });
 
             proto3-wire = final.haskell.lib.dontCheck (hfinal.callPackage ../packages/proto3-wire.nix  { });
             proto3-suite = final.lib.pipe (hfinal.callPackage ../packages/proto3-suite.nix { }) [
               final.haskell.lib.dontCheck
               final.haskell.lib.doJailbreak
+              # The swagger2 bound sits inside `if flag(swagger)`, which
+              # doJailbreak does not relax; grpc-mqtt does not need swagger.
+              (drv: final.haskell.lib.disableCabalFlag drv "swagger")
             ];
 
             grpc-haskell = final.lib.pipe (hfinal.callPackage ../packages/grpc-haskell.nix { }) [

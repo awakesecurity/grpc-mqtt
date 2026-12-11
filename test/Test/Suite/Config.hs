@@ -62,7 +62,7 @@ import Network.GRPC.HighLevel.Generated qualified as GRPC.Generated
 import Network.GRPC.LowLevel.Call (Endpoint (..))
 import Network.GRPC.Unsafe.ChannelArgs (Arg (..))
 
-import Network.MQTT.Topic (Topic)
+import Network.MQTT.Topic (TopicName, mkTopicName)
 
 import Network.TLS (defaultParamsClient)
 import Network.TLS qualified as TLS
@@ -84,7 +84,7 @@ data TestConfig = TestConfig
   , testConfigBrokerHost :: Host
   , testConfigServerPort :: Port
   , testConfigServerHost :: Host
-  , testConfigBaseTopic :: Topic
+  , testConfigBaseTopic :: TopicName
   , testConfigClientId :: String
   , testConfigRemoteId :: String
   , testConfigCertificatePath :: Maybe FilePath
@@ -153,7 +153,7 @@ askConfigMQTT = do
   mprivKeyFilepath <- asks testConfigPrivateKeyPath
   mcertStoreFilepath <- asks testConfigCertStorePath
 
-  (tlsSettings, useTLS) <- case (mcertFilepath, mprivKeyFilepath, mcertStoreFilepath) of
+  tlsSettings <- case (mcertFilepath, mprivKeyFilepath, mcertStoreFilepath) of
     (Just certFilepath, Just privKeyFilepath, Just certStoreFilepath) -> do
       cred <-
         liftIO $
@@ -177,15 +177,14 @@ askConfigMQTT = do
                       }
                 , TLS.clientHooks = def{TLS.onCertificateRequest = \_ -> return (Just cred)}
                 }
-      pure (settings, True)
-    _ -> pure (def, False)
+      pure (Just settings)
+    _ -> pure Nothing
 
   pure
     GRPC.MQTT.defaultMGConfig
-      { GRPC.MQTT._hostname = ByteString.Char8.unpack host
-      , GRPC.MQTT._port = port
-      , GRPC.MQTT._tlsSettings = tlsSettings
-      , GRPC.MQTT.useTLS = useTLS
+      { GRPC.MQTT.brokerHost = ByteString.Char8.unpack host
+      , GRPC.MQTT.brokerPort = fromIntegral port
+      , GRPC.MQTT.brokerTLS = tlsSettings
       }
 
 askClientConfigMQTT :: (MonadReader TestConfig m, MonadIO m) => m MQTTGRPCConfig
@@ -194,7 +193,7 @@ askClientConfigMQTT = do
   config <- askConfigMQTT
   pure
     config
-      { GRPC.MQTT._connID = clientid
+      { GRPC.MQTT.clientId = fromString clientid
       }
 
 askRemoteConfigMQTT :: (MonadReader TestConfig m, MonadIO m) => m MQTTGRPCConfig
@@ -203,7 +202,7 @@ askRemoteConfigMQTT = do
   config <- askConfigMQTT
   pure
     config
-      { GRPC.MQTT._connID = remoteid
+      { GRPC.MQTT.clientId = fromString remoteid
       }
 
 --------------------------------------------------------------------------------
@@ -264,13 +263,13 @@ instance IsOption (TestOption "server-host" Host) where
 
   parseValue = Just . TestOption @"server-host" . GRPC.Client.Host . ByteString.Char8.pack
 
-instance IsOption (TestOption "base-topic" Topic) where
+instance IsOption (TestOption "base-topic" TopicName) where
   optionName = "base-topic"
   optionHelp = "The base topic used by the MQTT broker."
 
   defaultValue = TestOption @"base-topic" "testMachine/testclient"
 
-  parseValue = Just . TestOption @"base-topic" . fromString
+  parseValue = fmap (TestOption @"base-topic") . rightToMaybe . mkTopicName . toText
 
 instance IsOption (TestOption "client-id" String) where
   optionName = "client-id"

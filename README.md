@@ -20,6 +20,30 @@ The basic flow of a request through this system:
 
 The two main components of this library are the modules `Client` and the `RemoteClient`.
 
+MQTT is provided by [mqtt-haskell](https://github.com/riz0id/mqtt-haskell), which supports MQTT 3.1.1 and 5.0.
+
+**Configuration**
+
+Both components connect to the MQTT broker with an `MQTTGRPCConfig`. Start from `defaultMGConfig` (MQTT 5.0 over plain
+TCP to port 1883, a clean session and a 30 second keep alive) and set the fields you need:
+
+```haskell
+import Data.Default (def)
+import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..), defaultMGConfig)
+
+myMQTTConfig :: MQTTGRPCConfig
+myMQTTConfig =
+  defaultMGConfig
+    { brokerHost = "broker.example.com"
+    , brokerPort = 8883
+    , brokerTLS = Just def -- TLS with the system's certificate store
+    , clientId = "my-client"
+    , mqttMsgSizeLimit = 128000
+    }
+```
+
+Base topics are `TopicName`s, which can be written as string literals (`"my/base/topic"`) or parsed with `mkTopicName`.
+
 **Client**
 
 A connection to the MQTT broker can be created and used via `withMQTTGRPCClient` by providing an `MQTTGRPCConfig`.

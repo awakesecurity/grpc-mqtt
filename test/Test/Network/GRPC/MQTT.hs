@@ -15,6 +15,7 @@ import Test.Network.GRPC.MQTT.Message qualified
 import Test.Network.GRPC.MQTT.Option qualified
 import Test.Network.GRPC.MQTT.Serial qualified
 import Test.Network.GRPC.MQTT.TOrderedQueue qualified
+import Test.Network.GRPC.MQTT.Topic qualified
 
 -- Network.GRPC.MQTT -----------------------------------------------------------
 
@@ -27,4 +28,5 @@ tests =
     , Test.Network.GRPC.MQTT.Option.tests
     , Test.Network.GRPC.MQTT.Serial.tests
     , Test.Network.GRPC.MQTT.TOrderedQueue.tests
+    , Test.Network.GRPC.MQTT.Topic.tests
     ]

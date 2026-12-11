@@ -2,7 +2,7 @@ cabal-version: 3.0
 
 name:        grpc-mqtt
 description: A library for making gRPC requests over an MQTT connection
-version:     1.0.0
+version:     2.0.0
 synopsis:    Run gRPC services over an MQTT connection
 license:     Apache-2.0
 author:      Arista Networks
@@ -15,10 +15,7 @@ extra-source-files:
   README.md
 
 tested-with:
-  GHC == 9.6.7
-  GHC == 9.8.4
-  GHC == 9.10.1
-  GHC == 9.12.2
+  GHC == 9.12.4
 
 custom-setup
   setup-depends: base, Cabal, filepath
@@ -52,14 +49,14 @@ common common
 
   build-depends:
     , async                >= 2.2.3    && < 2.3
-    , base                 >= 4.14     && < 4.22
+    , base                 >= 4.21     && < 4.22
     , bytestring           >= 0.10.6.0 && < 0.13
     , containers           >= 0.5      && < 0.8
     , deepseq              >= 1.4      && < 1.6
     , grpc-haskell         >= 0.3.0    && < 0.5
     , grpc-haskell-core    >= 0.5.0    && < 0.8
     , mtl                  >= 2.2.2    && < 2.4
-    , net-mqtt             >= 0.8.3    && < 0.9
+    , mqtt-haskell         >= 0.1      && < 0.2
     , proto3-suite         >= 0.5.2    && < 0.10
     , proto3-wire          >= 1.2.2    && < 1.5
     , relude               >= 0.7.0    && < 1.3
@@ -109,7 +106,6 @@ library
     Network.GRPC.MQTT.Wrapping
 
   other-modules:
-    Control.Concurrent.TMap
     Network.GRPC.HighLevel.Orphans
     Network.GRPC.MQTT.Message.Request.Core
     Proto.Mqtt
@@ -128,13 +124,14 @@ library
   --   proto3-suite:compile-proto-file
 
   build-depends:
-    , conduit-extra        >= 1.3.5   && < 1.4
     , crypton-connection   >= 0.3.1   && < 0.5
     , data-default         >= 0.7     && < 0.9
-    , network-conduit-tls  >= 1.3.2   && < 1.5
+    , focus                >= 1.0     && < 1.1
+    , network              >= 3.1     && < 3.3
     , nonce                >= 1.0.7   && < 1.1
-    , pqueue               >= 1.4.1.3 && < 1.7
+    , pqueue               >= 1.4.1.3 && < 1.8
     , safe-exceptions      >= 0.1.7   && < 0.2
+    , stm-containers       >= 1.2     && < 1.3
     , template-haskell     >= 2.16.0  && < 2.24
     , unliftio             >= 0.2.15  && < 0.3
     , unliftio-core        >= 0.2.0   && < 0.3
@@ -176,6 +173,7 @@ test-suite test
     Test.Network.GRPC.MQTT.Option.Gen
     Test.Network.GRPC.MQTT.Serial
     Test.Network.GRPC.MQTT.TOrderedQueue
+    Test.Network.GRPC.MQTT.Topic
     Test.Proto.Clients
     Test.Proto.RemoteClients
     Test.Proto.Service

@@ -1,8 +1,3 @@
--- Disable import lists, avoid enumerating the constructors for
--- 'Network.MQTT.Client.Property' (there are a lot), this is fine because this
--- module is only managing re-exports.
-{-# OPTIONS_GHC -Wno-missing-import-lists #-}
-
 -- |
 -- Module      :  Network.GRPC.MQTT
 -- Copyright   :  (c) Arista Networks, 2022-2023
@@ -13,21 +8,62 @@
 --
 -- @since 1.0.0
 module Network.GRPC.MQTT
-  ( -- * 'net-mqtt' Re-exports
-    module Network.MQTT.Client,
-    module Network.MQTT.Topic,
+  ( -- * 'mqtt-haskell' Re-exports
+
+    -- ** Connections
+    Client,
+    ClientId (..),
+    mkClientId,
+    emptyClientId,
+    ProtocolVersion (..),
+    SessionPolicy (..),
+    KeepAlive (..),
+    ConnectProperties,
+    WillProperties,
+
+    -- ** Messages
+    Message (..),
+    Payload (..),
+    QoS (..),
+
+    -- ** Topics
+    TopicName (..),
+    TopicLevel (..),
+    TopicFilter (..),
+    FilterLevel (..),
+    mkTopicName,
+    mkTopicLevel,
+    renderTopicName,
+    renderTopicFilter,
+
+    -- * Exceptions
+    MQTTException (..),
   )
 where
 
 --------------------------------------------------------------------------------
 
-import Network.MQTT.Client
-  ( LastWill (..),
-    MQTTException (..),
-    Property (..),
-    ProtocolLevel (..),
+import Network.MQTT
+  ( Client,
+    ClientId (..),
+    ConnectProperties,
+    FilterLevel (..),
+    KeepAlive (..),
+    Message (..),
+    Payload (..),
+    ProtocolVersion (..),
+    QoS (..),
+    SessionPolicy (..),
+    TopicFilter (..),
+    TopicLevel (..),
+    TopicName (..),
+    WillProperties,
+    emptyClientId,
+    mkClientId,
+    mkTopicLevel,
+    mkTopicName,
+    renderTopicFilter,
+    renderTopicName,
   )
-import Network.MQTT.Topic
-  ( Topic (unTopic),
-    mkTopic,
-  )
+
+import Network.GRPC.MQTT.Core (MQTTException (..))

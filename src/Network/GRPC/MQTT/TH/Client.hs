@@ -41,7 +41,7 @@ import Language.Haskell.TH qualified as TH
 import Network.GRPC.HighLevel (MethodName)
 import Network.GRPC.HighLevel qualified as GRPC
 
-import Network.MQTT.Topic (Topic)
+import Network.MQTT.Topic (TopicName)
 
 import Proto3.Suite.DotProto (DotProtoIdentifier, RPCMethod)
 import Proto3.Suite.DotProto qualified as DotProto
@@ -131,7 +131,7 @@ makeClientHandlerSigQ typeId = do
   typeNm <- queryProtoTypeNameQ typeId
   let tyCon :: Q Type
       tyCon = TH.conT typeNm
-   in [t|MQTTGRPCClient -> Topic -> $tyCon MQTTRequest MQTTResult|]
+   in [t|MQTTGRPCClient -> TopicName -> $tyCon MQTTRequest MQTTResult|]
 
 -- | TODO
 --

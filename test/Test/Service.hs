@@ -38,8 +38,6 @@ import Network.GRPC.HighLevel.Generated
   )
 import Network.GRPC.Unsafe qualified as GRPC.Unsafe
 
-import Network.MQTT.Client (QoS (QoS1), publishq)
-
 import Relude hiding (reader)
 
 import Turtle (NominalDiffTime, sleep)
@@ -54,10 +52,12 @@ import Test.Suite.Fixture qualified as Suite
 
 import Network.GRPC.MQTT.Client (MQTTGRPCClient, withMQTTGRPCClient)
 import Network.GRPC.MQTT.Client qualified as GRPC.MQTT.Client
-import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..))
+import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..), publishOrThrow)
 import Network.GRPC.MQTT.Logging (Logger (Logger), RemoteClientLogger (logger), defaultRemoteClientLogger)
 import Network.GRPC.MQTT.Logging qualified as GRPC.MQTT.Logging
 import Network.GRPC.MQTT.RemoteClient (runRemoteClient)
+import Network.GRPC.MQTT.Topic (TopicLevel (TopicLevel))
+import Network.MQTT ((</>))
 import Network.GRPC.MQTT.Types
   ( MQTTRequest (MQTTBiDiRequest, MQTTReaderRequest),
     MQTTResult (GRPCResult, MQTTError),
@@ -404,7 +404,7 @@ testMalformedMessage = do
       Async.withAsync remoteClient \_ -> do
         withMQTTGRPCClient logger clientConfig \clientMQTT -> do
           -- Send a malformed message to an unknown topic
-          publishq (GRPC.MQTT.Client.mqttClient clientMQTT) (baseTopic <> "bad") "blah" False QoS1 []
+          publishOrThrow (GRPC.MQTT.Client.mqttClient clientMQTT) (baseTopic </> TopicLevel "bad") "blah" []
           sleep 1
 
           -- Make a well-formed request to ensure the previous request did not

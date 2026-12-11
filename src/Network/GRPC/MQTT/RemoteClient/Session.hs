@@ -1,8 +1,9 @@
 {-# LANGUAGE BlockArguments #-}
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE RecursiveDo #-}
+{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE StandaloneKindSignatures #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- |
 -- Module      :  Network.GRPC.MQTT.RemoteClient.Session
@@ -17,7 +18,7 @@ module Network.GRPC.MQTT.RemoteClient.Session
   ( -- * Session
     Session (Session),
     runSessionIO,
-    withSession,
+    deliverToSession,
 
     -- ** Logging
     useSessionId,
@@ -43,10 +44,11 @@ module Network.GRPC.MQTT.RemoteClient.Session
     -- * Session Handles
     SessionHandle
       ( SessionHandle,
-        hdlThread,
         hdlRqtQueue,
-        hdlHeartbeat
+        hdlHeartbeat,
+        hdlTerminate
       ),
+    terminateSession,
 
     -- ** Session Watchdog
     newWatchdogIO,
@@ -82,20 +84,20 @@ where
 
 ----------------------------------------------------------------------------------
 
-import Control.Concurrent.Async (Async)
-import Control.Concurrent.Async qualified as Async
-
-import Control.Monad.IO.Unlift (MonadUnliftIO, withRunInIO)
+import Control.Monad.IO.Unlift (MonadUnliftIO)
 
 import Data.Time.Clock (NominalDiffTime)
 
 import Data.HashMap.Strict qualified as HashMap
-import Data.List (stripPrefix)
 import Data.Text qualified as Text
 
-import Network.MQTT.Topic (Filter, Topic (unTopic))
-import Network.MQTT.Topic qualified as Topic
+import Focus qualified
 
+import Network.MQTT.Topic.TH qualified as MQTT
+
+import StmContainers.Map qualified as StmMap
+
+import UnliftIO.Async (async, race_)
 import UnliftIO.Exception (finally)
 
 import Relude
@@ -104,18 +106,23 @@ import System.Timeout qualified as System
 
 ----------------------------------------------------------------------------------
 
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
-
 import Control.Concurrent.TOrderedQueue
-  ( TOrderedQueue,
+  ( Sequenced,
+    TOrderedQueue,
     newTOrderedQueueIO,
+    writeTOrderedQueue,
   )
 
 import Network.GRPC.MQTT.Core (Publisher)
 import Network.GRPC.MQTT.Logging (Logger (..), RemoteClientLogger (..))
 import Network.GRPC.MQTT.Logging qualified as Logging
 import Network.GRPC.MQTT.Message (Request)
+import Network.GRPC.MQTT.Topic
+  ( TopicFilter,
+    TopicLevel (TopicLevel, getTopicLevel),
+    TopicName,
+    renderTopicName,
+  )
 import Network.GRPC.MQTT.Topic qualified as Topic
 import Network.GRPC.MQTT.Types (ClientHandler, MethodMap, RemoteResult)
 
@@ -139,64 +146,78 @@ newtype Session a = Session
 runSessionIO :: Session a -> SessionConfig -> IO a
 runSessionIO session = runReaderT (unSession session)
 
--- | Lexically scoped session handler.
+-- | Delivers a request packet to the session with the ambient session ID.
 --
---   * If the ambient session id is not a member of the sessions map, a new
---     'SessionHandle' is created, assigned to the session id, and provided to
---     the inner function.
+--   * If the session already has a 'SessionHandle', the packet is written to
+--     its request queue.
 --
---   * If the ambient session id already has an associated 'SessionHandle', then
---     that session handle is provided to the inner function.
+--   * Otherwise a new 'SessionHandle' is registered under the session's
+--     response topic and
+--     the packet is written to its request queue, in the same STM transaction
+--     as the lookup. Only then is the inner function started, in a new
+--     thread, with the new 'SessionHandle'.
 --
--- The 'SessionHandle' created by 'withSession' is freed from the sessions map
--- after the inner function's timeout period expires or yields a result.
+-- Registering the handle before the session's thread starts means that a
+-- second packet for a new session always finds the session, instead of
+-- starting another one.
 --
--- @since 1.0.0
-withSession :: (SessionHandle -> Session ()) -> Session ()
-withSession k = do
-  config <- ask
-  let sessionKey = topicSid (cfgTopics config)
-  withRunInIO \runIO -> do
-    rec handle <- newSessionHandleIO thread
-        thread <- Async.async $ runIO do
-          insertSessionM sessionKey handle
-          finally (k handle) (deleteSessionM sessionKey)
-    pure ()
-
--- | Querys the ambient sessions map for session with the given session id
--- 'Topic'.
+-- The 'SessionHandle' is freed from the sessions map once the inner function
+-- yields a result, or once the session is ended with 'terminateSession'.
 --
--- @since 1.0.0
-lookupSessionM :: Topic -> Session (Maybe SessionHandle)
-lookupSessionM sid = do
+-- @since 2.0.0
+deliverToSession :: Sequenced ByteString -> (SessionHandle -> Session ()) -> Session ()
+deliverToSession packet k = do
   sessions <- asks cfgSessions
-  liftIO (atomically (TMap.lookup sid sessions))
+  sessionKey <- askResponseTopic
+  fresh <- liftIO newSessionHandleIO
+  isNew <- liftIO $ atomically do
+    (isNew, handle) <-
+      StmMap.focus
+        (Focus.cases ((True, fresh), Focus.Set fresh) \existing -> ((False, existing), Focus.Leave))
+        sessionKey
+        sessions
+    writeTOrderedQueue (hdlRqtQueue handle) packet
+    pure isNew
+  when isNew do
+    let terminated :: Session ()
+        terminated = liftIO (atomically (readTMVar (hdlTerminate fresh)))
+    void $ async do
+      race_ (k fresh) terminated `finally` deleteSessionM sessionKey
 
--- | Registers a new 'SessionHandle' with the given session id 'Topic' with the
+-- | Querys the ambient sessions map for the session with the given response
+-- topic.
+--
+-- @since 1.0.0
+lookupSessionM :: TopicName -> Session (Maybe SessionHandle)
+lookupSessionM key = do
+  sessions <- asks cfgSessions
+  liftIO (atomically (StmMap.lookup key sessions))
+
+-- | Registers a new 'SessionHandle' under the given response topic with the
 -- ambient sessions map.
 --
 -- @since 1.0.0
-insertSessionM :: Topic -> SessionHandle -> Session ()
-insertSessionM sid handle = do
+insertSessionM :: TopicName -> SessionHandle -> Session ()
+insertSessionM key handle = do
   sessions <- asks cfgSessions
-  liftIO (atomically (TMap.insert sid handle sessions))
+  liftIO (atomically (StmMap.insert handle key sessions))
 
--- | Frees the 'SessionHandle' with the given session id 'Topic' from the ambient
--- sessions map, if one exists.
+-- | Frees the 'SessionHandle' registered under the given response topic from
+-- the ambient sessions map, if one exists.
 --
 -- @since 1.0.0
-deleteSessionM :: Topic -> Session ()
-deleteSessionM sid = do
+deleteSessionM :: TopicName -> Session ()
+deleteSessionM key = do
   sessions <- asks cfgSessions
-  liftIO (atomically (TMap.delete sid sessions))
+  liftIO (atomically (StmMap.delete key sessions))
 
 -- Session - Logging ------------------------------------------------------------
 
 -- | Modify a `RemoteClientLogger` to prefix log messages with the session ID
-useSessionId :: Topic -> RemoteClientLogger -> RemoteClientLogger
+useSessionId :: TopicLevel -> RemoteClientLogger -> RemoteClientLogger
 useSessionId sid rcLogger@RemoteClientLogger{logger} = rcLogger{logger = prefixedLogger}
   where
-    prefixedLogger = logger{runLog = \msg -> runLog logger ("[" <> unTopic sid <> "]: " <> msg)}
+    prefixedLogger = logger{runLog = \msg -> runLog logger ("[" <> getTopicLevel sid <> "]: " <> msg)}
 
 -- | Write a request to the ambient session's logger.
 --
@@ -263,7 +284,7 @@ askMethodKey = do
   -- 'MethodMap' maps 'ByteString' keys of the form:
   --
   -- prop> askMethodKey ~ pure "/service/rpc"
-  topic <- Topic.unTopic <$> askMethodTopic
+  topic <- renderTopicName <$> askMethodTopic
   pure ("/" <> encodeUtf8 topic)
 
 -- Session - MQTT Topics --------------------------------------------------------
@@ -271,7 +292,7 @@ askMethodKey = do
 -- | TODO
 --
 -- @since 1.0.0
-askMethodTopic :: Session Topic
+askMethodTopic :: Session TopicName
 askMethodTopic =
   Topic.makeRPCMethodTopic
     <$> asks (topicSvc . cfgTopics)
@@ -280,7 +301,7 @@ askMethodTopic =
 -- | TODO
 --
 -- @since 1.0.0
-askRequestTopic :: Session Topic
+askRequestTopic :: Session TopicName
 askRequestTopic =
   Topic.makeRequestTopic
     <$> asks (topicBase . cfgTopics)
@@ -291,7 +312,7 @@ askRequestTopic =
 -- | TODO
 --
 -- @since 1.0.0
-askResponseTopic :: Session Topic
+askResponseTopic :: Session TopicName
 askResponseTopic =
   Topic.makeResponseTopic
     <$> asks (topicBase . cfgTopics)
@@ -303,35 +324,47 @@ askResponseTopic =
 -- ambient 'SessionConfig'.
 --
 -- @since 1.0.0
-askControlFilter :: Session Filter
+askControlFilter :: Session TopicFilter
 askControlFilter = Topic.makeControlFilter <$> asks (topicBase . cfgTopics)
 
 -- | Like 'makeRequestFilter', but uses the base topic provided by session's
 -- ambient 'SessionConfig'.
 --
 -- @since 1.0.0
-askRequestFilter :: Session Filter
+askRequestFilter :: Session TopicFilter
 askRequestFilter = Topic.makeRequestFilter <$> asks (topicBase . cfgTopics)
 
 -- SessionHandle ----------------------------------------------------------------
 
--- | TODO
+-- | The state shared between a session's thread and the thread that
+-- dispatches MQTT messages to sessions.
 --
 -- @since 1.0.0
 data SessionHandle = SessionHandle
-  { hdlThread :: Async ()
-  , hdlRqtQueue :: TOrderedQueue ByteString
-  , hdlHeartbeat :: TMVar ()
+  { -- | The session's request packets.
+    hdlRqtQueue :: TOrderedQueue ByteString
+  , -- | Filled by each heartbeat the session receives.
+    hdlHeartbeat :: TMVar ()
+  , -- | Filled to end the session; see 'terminateSession'.
+    hdlTerminate :: TMVar ()
   }
 
--- | Constructs a 'SessionHandle' monitoring from a request handler thread.
+-- | Constructs a new 'SessionHandle'.
 --
 -- @since 1.0.0
-newSessionHandleIO :: Async () -> IO SessionHandle
-newSessionHandleIO thread = do
-  SessionHandle thread
+newSessionHandleIO :: IO SessionHandle
+newSessionHandleIO =
+  SessionHandle
     <$> newTOrderedQueueIO
     <*> newTMVarIO ()
+    <*> newEmptyTMVarIO
+
+-- | Ends the session: its thread is cancelled and its handle freed from the
+-- sessions map. This does not wait for the session's thread to finish.
+--
+-- @since 2.0.0
+terminateSession :: SessionHandle -> STM ()
+terminateSession handle = void (tryPutTMVar (hdlTerminate handle) ())
 
 -- | TODO
 --
@@ -358,7 +391,10 @@ newWatchdogIO period'sec var = do
 --
 -- @since 1.0.0
 data SessionConfig = SessionConfig
-  { cfgSessions :: TMap Topic SessionHandle
+  { -- | The live sessions, keyed by each session's response topic
+    -- ('Topic.makeResponseTopic'). Every operation on the map, including
+    -- adding or removing a session, is part of the enclosing STM transaction.
+    cfgSessions :: StmMap.Map TopicName SessionHandle
   , cfgLogger :: RemoteClientLogger
   , cfgTopics :: {-# UNPACK #-} !SessionTopic
   , cfgMsgSize :: {-# UNPACK #-} !Word32
@@ -376,21 +412,26 @@ data SessionConfig = SessionConfig
 --
 -- @since 1.0.0
 data SessionTopic = SessionTopic
-  { topicBase :: {-# UNPACK #-} !Topic
-  , topicSid :: {-# UNPACK #-} !Topic
-  , topicSvc :: {-# UNPACK #-} !Topic
-  , topicRpc :: {-# UNPACK #-} !Topic
+  { topicBase :: !TopicName
+  , topicSid :: {-# UNPACK #-} !TopicLevel
+  , topicSvc :: {-# UNPACK #-} !TopicLevel
+  , topicRpc :: {-# UNPACK #-} !TopicLevel
   }
   deriving (Eq, Generic, Show)
 
 -- SessionTopic -----------------------------------------------------------------
 
--- | TODO
+-- | Parses a request topic of the form
+-- @base/grpc/request/{sid}/{svc}/{rpc}@ for the given base topic. The dots of
+-- the service name, which the client escapes as @-@, are restored.
+--
+-- >>> fromRqtTopic "base" "base/grpc/request/sid/my-service/Method"
+-- Just (SessionTopic {topicBase = "base", topicSid = "sid", topicSvc = "my.service", topicRpc = "Method"})
 --
 -- @since 1.0.0
-fromRqtTopic :: Topic -> Topic -> Maybe SessionTopic
+fromRqtTopic :: TopicName -> TopicName -> Maybe SessionTopic
 fromRqtTopic base topic = do
-  ["grpc", "request", sid, escapedSvc, rpc] <- stripPrefix (Topic.split base) (Topic.split topic)
+  [MQTT.topic|grpc/request/+sid/+escapedSvc/+rpc|] <- Topic.topicUnder base topic
 
   let unescapeDots :: Text -> Text
       unescapeDots =
@@ -398,5 +439,6 @@ fromRqtTopic base topic = do
           '-' -> '.'
           c -> c
 
-  svc <- Topic.mkTopic $ unescapeDots $ Topic.unTopic escapedSvc
+  -- Replacing '-' with '.' cannot make a valid topic level invalid.
+  let svc = TopicLevel (unescapeDots (getTopicLevel escapedSvc))
   pure (SessionTopic base sid svc rpc)

@@ -22,7 +22,7 @@ import Test.Tasty.Options (OptionDescription (Option))
 import Test.Tasty.Runners (NumThreads)
 
 import Network.GRPC.HighLevel.Client (Host, Port)
-import Network.MQTT.Topic (Topic)
+import Network.MQTT.Topic (TopicName)
 
 #if MIN_VERSION_relude(1,1,0)
 import Relude
@@ -69,7 +69,7 @@ testOptions =
   , Option (Proxy @(TestOption "broker-host" Host))
   , Option (Proxy @(TestOption "server-port" Port))
   , Option (Proxy @(TestOption "server-host" Host))
-  , Option (Proxy @(TestOption "base-topic" Topic))
+  , Option (Proxy @(TestOption "base-topic" TopicName))
   , Option (Proxy @(TestOption "client-id" String))
   , Option (Proxy @(TestOption "remote-id" String))
   , Option (Proxy @(TestOption "certificate-path" (Maybe FilePath)))

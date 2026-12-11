@@ -1,4 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE RecordWildCards #-}
 
 -- |
@@ -13,15 +12,30 @@
 --
 -- @since 1.0.0
 module Network.GRPC.MQTT.Core
-  ( MQTTGRPCConfig (..),
-    connectMQTT,
-    heartbeatPeriodSeconds,
+  ( -- * Configuration
+    MQTTGRPCConfig (..),
     defaultMGConfig,
-    subscribeOrThrow,
-    withSubscription,
+
+    -- * Connecting
+    connectMQTT,
+    openTransport,
+    toConnectOptions,
+
+    -- * Exceptions
+    MQTTException (..),
+
+    -- * Publishing
     Publisher,
+    publishOrThrow,
     mkSequencedPublish,
     readIndexFromProperties,
+
+    -- * Subscribing
+    subscribeOrThrow,
+    withSubscription,
+
+    -- * Heartbeats
+    heartbeatPeriodSeconds,
   )
 where
 
@@ -29,206 +43,332 @@ where
 
 import Control.Concurrent.TOrderedQueue (SequenceId (SequenceId, Unordered))
 
-import Control.Exception (bracket_, throw)
-
-import Data.Conduit.Network (AppData, appSink, appSource)
-import Data.Conduit.Network.TLS
-  ( TLSClientConfig
-      ( tlsClientSockSettings,
-        tlsClientTLSSettings,
-        tlsClientUseTLS
-      ),
-    runTLSClient,
-    tlsClientConfig,
-  )
+import Control.Exception (bracket_, throwIO)
 
 import Data.Default (def)
+import Data.List qualified as List
 
-import Data.Time.Clock (NominalDiffTime)
+import Data.Time.Clock (DiffTime, NominalDiffTime, diffTimeToPicoseconds)
 
-import Data.ByteString.Char8 qualified as ByteString.Char8
-import Data.List qualified as L
-
-import Network.Connection (ProxySettings, TLSSettings)
-
-import Network.MQTT.Client
-  ( MQTTClient,
-    MQTTConduit,
-    MQTTConfig
-      ( MQTTConfig,
-        _cleanSession,
-        _connID,
-        _connProps,
-        _connectTimeout,
-        _hostname,
-        _lwt,
-        _msgCB,
-        _password,
-        _port,
-        _protocol,
-        _tlsSettings,
-        _username,
-        _pingPeriod,
-        _pingPatience
+import Network.Connection
+  ( ConnectionParams
+      ( ConnectionParams,
+        connectionHostname,
+        connectionPort,
+        connectionUseSecure,
+        connectionUseSocks
       ),
-    MQTTException (MQTTException),
-    MessageCallback (NoCallback),
-    Property (PropUserProperty),
-    QoS (QoS1),
-    SubOptions (_subQoS),
-    Topic,
-    publishq,
-    runMQTTConduit,
-    subOptions,
+    ProxySettings,
+    TLSSettings,
+    connectTo,
+    connectionClose,
+    connectionGet,
+    connectionPut,
+    initConnectionContext,
+  )
+
+import Network.MQTT
+  ( Client,
+    ClientId,
+    CloseReason,
+    ConnectError (ConnectTimeout),
+    ConnectOptions (..),
+    ConnectProperties,
+    KeepAlive (KeepAlive),
+    LocalError,
+    Message (..),
+    Payload (Payload),
+    ProtocolVersion (MQTT50),
+    PublishResult (Rejected),
+    QoS (AtLeastOnce),
+    ReasonCode,
+    RetainHandling (SendRetainedOnSubscribe),
+    SessionPolicy (CleanSession),
+    SubscribeOptions (..),
+    Subscription (Subscription),
+    SubscriptionFilter (PlainFilter),
+    TopicFilter,
+    TopicName,
+    Transport (..),
+    WillProperties,
+    connect,
+    emptyClientId,
+    publish,
+    reasonIsFailure,
     subscribe,
     unsubscribe,
   )
-import Network.MQTT.Topic (Filter (unFilter))
-import Network.MQTT.Types (LastWill, ProtocolLevel (Protocol50), SubErr)
+import Network.MQTT.Packet.Publish
+  ( PublishProperties (propUserProperties),
+    defaultPublishProperties,
+  )
+import Network.Socket (HostName, PortNumber)
 
 import Relude
 
+import System.Timeout qualified as System
+
 --------------------------------------------------------------------------------
 
--- | Superset of 'MQTTConfig'
+-- | Configuration for the MQTT connection used by gRPC-MQTT clients and
+-- remote clients.
 --
--- @since 1.0.0
+-- @since 2.0.0
 data MQTTGRPCConfig = MQTTGRPCConfig
-  { -- | Whether or not to use TLS for the connection
-    useTLS :: Bool
+  { -- | Hostname of the MQTT broker.
+    brokerHost :: HostName
+  , -- | Port of the MQTT broker.
+    brokerPort :: PortNumber
+  , -- | TLS settings for the broker connection, or 'Nothing' for plain TCP.
+    brokerTLS :: Maybe TLSSettings
+  , -- | Proxy to use to connect to the MQTT broker.
+    brokerProxy :: Maybe ProxySettings
+  , -- | Client identifier sent in CONNECT.
+    clientId :: ClientId
+  , -- | MQTT protocol version.
+    protocolVersion :: ProtocolVersion
+  , -- | Whether the broker keeps session state after the connection closes.
+    sessionPolicy :: SessionPolicy
+  , -- | Keep alive interval sent in CONNECT. The client sends PINGREQ when
+    -- nothing else has been sent for this long.
+    keepAlive :: KeepAlive
+  , -- | Will message the broker publishes if the connection is lost.
+    will :: Maybe (Message TopicName WillProperties)
+  , -- | User name sent in CONNECT.
+    userName :: Maybe Text
+  , -- | Password sent in CONNECT.
+    password :: Maybe ByteString
+  , -- | MQTT 5.0 CONNECT properties.
+    connectProps :: ConnectProperties
+  , -- | How long to wait for the transport to open, and then for CONNACK.
+    connectTimeout :: DiffTime
+  , -- | How long to wait for PINGRESP before the connection is closed.
+    pingTimeout :: DiffTime
   , -- | Maximum size for an MQTT message in bytes. This value must be greater
     -- than or equal to 16 bytes and less than 256mB, see:
     -- 'Network.GRPC.MQTT.Message.Packet.makePacketSender'.
     mqttMsgSizeLimit :: Word32
-  , -- | Proxy to use to connect to the MQTT broker
-    brokerProxy :: Maybe ProxySettings
   , -- | Limit the rate of publishing data to the MQTT broker in bytes per second.
     -- 4GiB/s is the maximum allowed rate. If a rate larger than 4GiB/s is supplied,
     -- publishing will still be limited to 4GiB/s
     -- If this option is not supplied, no rate limit is applied.
     mqttPublishRateLimit :: Maybe Natural
-  , _cleanSession :: Bool
-  , _lwt :: Maybe LastWill
-  , _msgCB :: MessageCallback
-  , _protocol :: ProtocolLevel
-  , _connProps :: [Property]
-  , _hostname :: String
-  , _port :: Int
-  , _connID :: String
-  , _username :: Maybe String
-  , _password :: Maybe String
-  , _connectTimeout :: Int
-  , _tlsSettings :: TLSSettings
-  , _pingPeriod :: Int
-  , _pingPatience :: Int
   }
 
--- | The default 'MQTTGRPCConfig'.
+-- | The default 'MQTTGRPCConfig': MQTT 5.0 over plain TCP to port 1883, with a
+-- clean session, a 30 second keep alive and a 128000 byte message size limit.
 --
 -- @since 1.0.0
 defaultMGConfig :: MQTTGRPCConfig
 defaultMGConfig =
   MQTTGRPCConfig
-    { useTLS = False
-    , mqttMsgSizeLimit = 128000
+    { brokerHost = ""
+    , brokerPort = 1883
+    , brokerTLS = Nothing
     , brokerProxy = Nothing
+    , clientId = emptyClientId
+    , protocolVersion = MQTT50
+    , sessionPolicy = CleanSession
+    , keepAlive = KeepAlive 30
+    , will = Nothing
+    , userName = Nothing
+    , password = Nothing
+    , connectProps = def
+    , connectTimeout = 180
+    , pingTimeout = 90
+    , mqttMsgSizeLimit = 128000
     , mqttPublishRateLimit = Nothing
-    , _cleanSession = True
-    , _lwt = Nothing
-    , _msgCB = NoCallback
-    , _protocol = Protocol50
-    , _connProps = []
-    , _hostname = ""
-    , _port = 1883
-    , _connID = []
-    , _username = Nothing
-    , _password = Nothing
-    , _connectTimeout = 180000000
-    , _tlsSettings = def
-    , _pingPeriod = 30000000
-    , _pingPatience = 90000000
     }
 
--- | Project 'MQTTConfig' from 'MQTTGRPCConfig'
---
--- @since 1.0.0
-getMQTTConfig :: MQTTGRPCConfig -> MQTTConfig
-getMQTTConfig MQTTGRPCConfig{..} = MQTTConfig{..}
+-- Connecting ------------------------------------------------------------------
 
--- | Connect to an MQTT broker
+-- | The 'ConnectOptions' for connecting over the given 'Transport' with the
+-- settings of an 'MQTTGRPCConfig'.
+--
+-- @since 2.0.0
+toConnectOptions :: MQTTGRPCConfig -> Transport -> ConnectOptions
+toConnectOptions MQTTGRPCConfig{..} transport =
+  ConnectOptions
+    { optionsVersion = protocolVersion
+    , optionsClientId = clientId
+    , optionsKeepAlive = keepAlive
+    , optionsSession = sessionPolicy
+    , optionsWill = will
+    , optionsUserName = userName
+    , optionsPassword = password
+    , optionsProperties = connectProps
+    , optionsDeliveryCapacity = def
+    , optionsPingTimeout = Just pingTimeout
+    , optionsConnectTimeout = Just connectTimeout
+    , optionsPayloadFormatCheck = False
+    , optionsAuth = Nothing
+    , optionsTransport = transport
+    , optionsSessionStore = Nothing
+    , optionsSessionFailure = const (pure ())
+    }
+
+-- | Opens a connection to the broker named by the 'MQTTGRPCConfig', using TLS
+-- and a proxy if the config asks for them.
+--
+-- Throws 'ConnectFailed' 'ConnectTimeout' if the connection is not open
+-- within the config's 'connectTimeout'.
+--
+-- @since 2.0.0
+openTransport :: MQTTGRPCConfig -> IO Transport
+openTransport MQTTGRPCConfig{..} = do
+  context <- initConnectionContext
+  let params :: ConnectionParams
+      params =
+        ConnectionParams
+          { connectionHostname = brokerHost
+          , connectionPort = brokerPort
+          , connectionUseSecure = brokerTLS
+          , connectionUseSocks = brokerProxy
+          }
+  opened <- timeoutDiffTime connectTimeout (connectTo context params)
+  case opened of
+    Nothing -> throwIO (ConnectFailed ConnectTimeout)
+    Just conn ->
+      pure
+        Transport
+          { transportSend = connectionPut conn
+          , transportRecv = connectionGet conn
+          , transportClose = connectionClose conn
+          }
+
+-- | Connect to an MQTT broker. Throws 'ConnectFailed' if the broker does not
+-- accept the connection.
 --
 -- @since 1.0.0
-connectMQTT :: (MonadIO io) => MQTTGRPCConfig -> io MQTTClient
-connectMQTT cfg@MQTTGRPCConfig{..} = liftIO $ runMQTTConduit runClient (getMQTTConfig cfg)
+connectMQTT :: MonadIO io => MQTTGRPCConfig -> io Client
+connectMQTT cfg = liftIO do
+  transport <- openTransport cfg
+  connect (toConnectOptions cfg transport) >>= \case
+    Left err -> throwIO (ConnectFailed err)
+    Right (client, _) -> pure client
+
+-- | Like 'System.timeout', but takes the period as a 'DiffTime'. A period of
+-- zero or less means no timeout.
+timeoutDiffTime :: DiffTime -> IO a -> IO (Maybe a)
+timeoutDiffTime period action
+  | period <= 0 = Just <$> action
+  | otherwise = System.timeout micros action
   where
-    runClient :: (MQTTConduit -> IO a) -> IO a
-    runClient app = runTLSClient tlsCfg (app . toMQTTConduit)
+    micros :: Int
+    micros = fromInteger (min (toInteger (maxBound :: Int)) (diffTimeToPicoseconds period `div` 1_000_000))
 
-    tlsCfg :: TLSClientConfig
-    tlsCfg =
-      (tlsClientConfig _port (ByteString.Char8.pack _hostname))
-        { tlsClientTLSSettings = _tlsSettings
-        , tlsClientUseTLS = useTLS
-        , tlsClientSockSettings = brokerProxy
-        }
+-- Exceptions ------------------------------------------------------------------
 
-    toMQTTConduit :: AppData -> MQTTConduit
-    toMQTTConduit ad = (appSource ad, appSink ad)
-
--- | Period for heartbeat messages
+-- | Exceptions raised by the MQTT operations of this library.
 --
--- @since 1.0.0
-heartbeatPeriodSeconds :: NominalDiffTime
-heartbeatPeriodSeconds = 10
+-- @since 2.0.0
+data MQTTException
+  = -- | The broker did not accept the connection.
+    ConnectFailed ConnectError
+  | -- | A PUBLISH to the topic could not be sent.
+    PublishFailed TopicName LocalError
+  | -- | The broker answered a PUBLISH to the topic with a failure reason code.
+    PublishRejected TopicName ReasonCode
+  | -- | A SUBSCRIBE could not be sent.
+    SubscribeFailed LocalError
+  | -- | The broker refused a subscription to each of these filters.
+    SubscribeRejected [(TopicFilter, ReasonCode)]
+  | -- | The connection to the broker closed for a reason other than a
+    -- disconnect by this client.
+    ConnectionLost CloseReason
+  deriving stock (Eq, Show)
 
-subscribeOrThrow :: MQTTClient -> [Filter] -> IO ()
-subscribeOrThrow client topics = do
-  let subTopics = zip topics (repeat subOptions{_subQoS = QoS1})
-  (subResults, _) <- subscribe client subTopics []
-  let taggedResults = zipWith (\t -> first (t,)) topics subResults
-  let subFailures = lefts taggedResults
-  unless (null subFailures) $ do
-    let err = L.unlines $ fmap errMsg subFailures
-    throw $ MQTTException err
-  where
-    errMsg :: (Filter, SubErr) -> String
-    errMsg (topic, subErr) =
-      "Failed to subscribe to the topic: "
-        <> toString (unFilter topic)
-        <> "Reason: "
-        <> show subErr
+-- | @since 2.0.0
+instance Exception MQTTException
 
-withSubscription :: MQTTClient -> [Filter] -> IO a -> IO a
-withSubscription client topics =
-  bracket_
-    (subscribeOrThrow client topics)
-    (unsubscribe client topics [])
+-- Publishing ------------------------------------------------------------------
 
 -- | A type synonym representing a simplified function for publishing MQTT messages
 type Publisher = ByteString -> IO ()
 
+-- | Publishes a message at QoS 1 with the given user properties, and waits for
+-- the broker's acknowledgement.
+--
+-- Throws 'PublishFailed' if the message could not be sent, and
+-- 'PublishRejected' if the broker refused it.
+--
+-- @since 2.0.0
+publishOrThrow :: Client -> TopicName -> ByteString -> [(Text, Text)] -> IO ()
+publishOrThrow client topic payload userProperties = do
+  let message :: Message TopicName PublishProperties
+      message =
+        Message
+          { messageTopic = topic
+          , messagePayload = Payload payload
+          , messageQoS = AtLeastOnce
+          , messageRetain = False
+          , messageProperties = defaultPublishProperties{propUserProperties = userProperties}
+          }
+  publish client message >>= \case
+    Left err -> throwIO (PublishFailed topic err)
+    Right (Rejected code) -> throwIO (PublishRejected topic code)
+    Right _ -> pure ()
+
 -- | Returns a MQTT `Publisher` which will annotate each MQTT message with a
 -- sequence number as a user property "i". The sequence number will be incremented
 -- each time a message is published.
-mkSequencedPublish :: MonadIO m => MQTTClient -> Topic -> m Publisher
+mkSequencedPublish :: MonadIO m => Client -> TopicName -> m Publisher
 mkSequencedPublish client topic = do
   indexVar <- newTVarIO (0 :: Natural)
 
   let sequencedPublish message = do
         index <- atomically do
           i <- readTVar indexVar
-          modifyTVar' indexVar (+ 1)
+          writeTVar indexVar (i + 1)
           pure i
-
-        publishq client topic (fromStrict message) False QoS1 [PropUserProperty "i" (show index)]
+        publishOrThrow client topic message [("i", show index)]
 
   pure sequencedPublish
 
 -- | Takes the first user property "i" as a `SequnceId`. Or returns `Unordered`
 -- if no "i" property is present or the value fails to parse as a `Natural`.
-readIndexFromProperties :: [Property] -> SequenceId
+readIndexFromProperties :: PublishProperties -> SequenceId
 readIndexFromProperties props = maybe Unordered SequenceId do
-  v <- listToMaybe do
-    PropUserProperty "i" v <- props
-    pure (decodeUtf8 v)
-  readMaybe v
+  v <- List.lookup "i" (propUserProperties props)
+  readMaybe (toString v)
+
+-- Subscribing -----------------------------------------------------------------
+
+-- | Subscribes to each of the filters at QoS 1.
+--
+-- Throws 'SubscribeFailed' if the SUBSCRIBE could not be sent, and
+-- 'SubscribeRejected' if the broker refused any of the filters.
+subscribeOrThrow :: Client -> NonEmpty TopicFilter -> IO ()
+subscribeOrThrow client filters = do
+  let subscription :: TopicFilter -> Subscription
+      subscription topicFilter = Subscription (PlainFilter topicFilter) subscribeOptions
+  subscribe client (subscription <$> filters) def >>= \case
+    Left err -> throwIO (SubscribeFailed err)
+    Right codes -> do
+      let failures = filter (reasonIsFailure . snd) (zip (toList filters) codes)
+      unless (null failures) (throwIO (SubscribeRejected failures))
+  where
+    subscribeOptions :: SubscribeOptions
+    subscribeOptions =
+      SubscribeOptions
+        { subOptMaxQoS = AtLeastOnce
+        , subOptNoLocal = False
+        , subOptRetainAsPublished = False
+        , subOptRetainHandling = SendRetainedOnSubscribe
+        }
+
+-- | Subscribes to the filters for the duration of the action. A failure to
+-- unsubscribe afterwards is ignored.
+withSubscription :: Client -> NonEmpty TopicFilter -> IO a -> IO a
+withSubscription client filters =
+  bracket_
+    (subscribeOrThrow client filters)
+    (void (unsubscribe client (PlainFilter <$> filters) def))
+
+-- Heartbeats ------------------------------------------------------------------
+
+-- | Period for heartbeat messages
+--
+-- @since 1.0.0
+heartbeatPeriodSeconds :: NominalDiffTime
+heartbeatPeriodSeconds = 10

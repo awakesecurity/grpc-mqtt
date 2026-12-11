@@ -106,7 +106,6 @@ library
     Network.GRPC.MQTT.Wrapping
 
   other-modules:
-    Control.Concurrent.TMap
     Network.GRPC.HighLevel.Orphans
     Network.GRPC.MQTT.Message.Request.Core
     Proto.Mqtt
@@ -127,10 +126,12 @@ library
   build-depends:
     , crypton-connection   >= 0.3.1   && < 0.5
     , data-default         >= 0.7     && < 0.9
+    , focus                >= 1.0     && < 1.1
     , network              >= 3.1     && < 3.3
     , nonce                >= 1.0.7   && < 1.1
     , pqueue               >= 1.4.1.3 && < 1.8
     , safe-exceptions      >= 0.1.7   && < 0.2
+    , stm-containers       >= 1.2     && < 1.3
     , template-haskell     >= 2.16.0  && < 2.24
     , unliftio             >= 0.2.15  && < 0.3
     , unliftio-core        >= 0.2.0   && < 0.3

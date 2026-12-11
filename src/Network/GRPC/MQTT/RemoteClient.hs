@@ -1,5 +1,7 @@
+{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- |
 -- Module      :  Network.GRPC.MQTT.RemoteClient
@@ -49,6 +51,7 @@ import Network.MQTT
     receive,
   )
 import Network.MQTT qualified as MQTT
+import Network.MQTT.Topic.TH qualified as MQTT
 
 import Proto3.Suite qualified as Proto3
 
@@ -56,12 +59,11 @@ import Proto3.Wire.Decode qualified as Decode
 
 import Relude hiding (reader)
 
+import StmContainers.Map qualified as StmMap
+
 import UnliftIO.Async (concurrently_)
 
 ---------------------------------------------------------------------------------
-
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
 
 import Network.GRPC.HighLevel.Extra (wireEncodeMetadataMap)
 
@@ -114,13 +116,13 @@ import Network.GRPC.MQTT.RemoteClient.Session qualified as Session
 import Network.GRPC.MQTT.Serial (WireDecodeOptions, WireEncodeOptions)
 import Network.GRPC.MQTT.Serial qualified as Serial
 import Network.GRPC.MQTT.Topic
-  ( TopicLevel (TopicLevel, getTopicLevel),
+  ( TopicLevel (getTopicLevel),
     TopicName,
     makeControlFilter,
     makeRequestFilter,
     makeResponseTopic,
     renderTopicName,
-    stripTopicPrefix,
+    topicUnder,
   )
 import Network.GRPC.MQTT.Types (ClientHandler (..), MethodMap, RemoteResult (..))
 
@@ -165,7 +167,7 @@ runRemoteClientWithConnect ::
   MethodMap ->
   IO ()
 runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logger} cfg baseTopic methods = do
-  sessions <- TMap.emptyIO
+  sessions <- StmMap.newIO
   bracket (connect cfg) disconnect' \client -> do
     subRemoteClient client baseTopic
     receiveLoop sessions client
@@ -173,7 +175,7 @@ runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logge
     -- Receives each message and passes it to 'handleGateway', until the
     -- connection closes. This is the only thread that receives from the
     -- client, so 'handleGateway' must never block.
-    receiveLoop :: TMap TopicLevel SessionHandle -> Client -> IO ()
+    receiveLoop :: StmMap.Map TopicName SessionHandle -> Client -> IO ()
     receiveLoop sessions client =
       try (receive client) >>= \case
         Left (ConnectionClosed ClosedByUser) -> pure ()
@@ -182,16 +184,16 @@ runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logge
           handleGateway sessions client message
           receiveLoop sessions client
 
-    handleGateway :: TMap TopicLevel SessionHandle -> Client -> MQTT.Message TopicName PublishProperties -> IO ()
+    handleGateway :: StmMap.Map TopicName SessionHandle -> Client -> MQTT.Message TopicName PublishProperties -> IO ()
     handleGateway sessions client message = do
       let topic = MQTT.messageTopic message
       let msg = getPayload (MQTT.messagePayload message)
       let props = MQTT.messageProperties message
       handleAny handleError do
         case fromRqtTopic baseTopic topic of
-          Nothing -> case stripTopicPrefix baseTopic topic of
-            Just [TopicLevel "grpc", TopicLevel "session", sessionId, TopicLevel "control"] ->
-              atomically (TMap.lookup sessionId sessions) >>= \case
+          Nothing -> case topicUnder baseTopic topic of
+            Just [MQTT.topic|grpc/session/+sessionId/control|] ->
+              atomically (StmMap.lookup (makeResponseTopic baseTopic sessionId) sessions) >>= \case
                 Nothing ->
                   let logmsg :: Text
                       logmsg = "Recieved control for non-existent session: " <> getTopicLevel sessionId

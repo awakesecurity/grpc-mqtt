@@ -1,26 +1,26 @@
 { mkDerivation, async, attoparsec, attoparsec-binary, base
 , bytestring, containers, data-default, directory, fetchgit
-, hedgehog, lib, mtl, nanotime, network, process, safe-exceptions
-, stm, tasty, tasty-hedgehog, template-haskell, text, time
-, transformers
+, hashable, hedgehog, lib, mtl, nanotime, network, process
+, safe-exceptions, stm, tasty, tasty-hedgehog, template-haskell
+, text, time, transformers
 }:
 mkDerivation {
   pname = "mqtt-haskell";
   version = "0.1.0.0";
   src = fetchgit {
     url = "https://github.com/riz0id/mqtt-haskell.git";
-    sha256 = "03zxw9a2182sw8v3965f7sjnvp5w5w7520r2mb6j9kzx74hcmkpx";
-    rev = "3e319b3039c6d7d961417a303b0aec834c9d5660";
+    sha256 = "0qcjja1rr7yl794yv2psa2rxm4ldzm1mpn8sx92cai30nb7pgl68";
+    rev = "c38fa571cc7a17a6a99a8bf0426173dc3ac2e0ec";
     fetchSubmodules = true;
   };
   libraryHaskellDepends = [
     async attoparsec attoparsec-binary base bytestring containers
-    data-default mtl nanotime network safe-exceptions stm
+    data-default hashable mtl nanotime network safe-exceptions stm
     template-haskell text time transformers
   ];
   testHaskellDepends = [
-    base bytestring containers data-default directory hedgehog nanotime
-    process stm tasty tasty-hedgehog text
+    base bytestring containers data-default directory hashable hedgehog
+    nanotime process stm tasty tasty-hedgehog text
   ];
   benchmarkHaskellDepends = [ base ];
   description = "A Haskell library for the MQTT 3.1.1 and 5.0 protocols";

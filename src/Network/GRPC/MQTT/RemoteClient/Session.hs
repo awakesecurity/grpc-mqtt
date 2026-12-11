@@ -1,7 +1,9 @@
 {-# LANGUAGE BlockArguments #-}
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE StandaloneKindSignatures #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- |
 -- Module      :  Network.GRPC.MQTT.RemoteClient.Session
@@ -89,6 +91,12 @@ import Data.Time.Clock (NominalDiffTime)
 import Data.HashMap.Strict qualified as HashMap
 import Data.Text qualified as Text
 
+import Focus qualified
+
+import Network.MQTT.Topic.TH qualified as MQTT
+
+import StmContainers.Map qualified as StmMap
+
 import UnliftIO.Async (async, race_)
 import UnliftIO.Exception (finally)
 
@@ -97,9 +105,6 @@ import Relude
 import System.Timeout qualified as System
 
 ----------------------------------------------------------------------------------
-
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
 
 import Control.Concurrent.TOrderedQueue
   ( Sequenced,
@@ -146,7 +151,8 @@ runSessionIO session = runReaderT (unSession session)
 --   * If the session already has a 'SessionHandle', the packet is written to
 --     its request queue.
 --
---   * Otherwise a new 'SessionHandle' is registered under the session ID and
+--   * Otherwise a new 'SessionHandle' is registered under the session's
+--     response topic and
 --     the packet is written to its request queue, in the same STM transaction
 --     as the lookup. Only then is the inner function started, in a new
 --     thread, with the new 'SessionHandle'.
@@ -162,48 +168,48 @@ runSessionIO session = runReaderT (unSession session)
 deliverToSession :: Sequenced ByteString -> (SessionHandle -> Session ()) -> Session ()
 deliverToSession packet k = do
   sessions <- asks cfgSessions
-  sessionKey <- asks (topicSid . cfgTopics)
+  sessionKey <- askResponseTopic
   fresh <- liftIO newSessionHandleIO
   isNew <- liftIO $ atomically do
-    TMap.lookup sessionKey sessions >>= \case
-      Just existing -> do
-        writeTOrderedQueue (hdlRqtQueue existing) packet
-        pure False
-      Nothing -> do
-        TMap.insert sessionKey fresh sessions
-        writeTOrderedQueue (hdlRqtQueue fresh) packet
-        pure True
+    (isNew, handle) <-
+      StmMap.focus
+        (Focus.cases ((True, fresh), Focus.Set fresh) \existing -> ((False, existing), Focus.Leave))
+        sessionKey
+        sessions
+    writeTOrderedQueue (hdlRqtQueue handle) packet
+    pure isNew
   when isNew do
     let terminated :: Session ()
         terminated = liftIO (atomically (readTMVar (hdlTerminate fresh)))
     void $ async do
       race_ (k fresh) terminated `finally` deleteSessionM sessionKey
 
--- | Querys the ambient sessions map for session with the given session id.
+-- | Querys the ambient sessions map for the session with the given response
+-- topic.
 --
 -- @since 1.0.0
-lookupSessionM :: TopicLevel -> Session (Maybe SessionHandle)
-lookupSessionM sid = do
+lookupSessionM :: TopicName -> Session (Maybe SessionHandle)
+lookupSessionM key = do
   sessions <- asks cfgSessions
-  liftIO (atomically (TMap.lookup sid sessions))
+  liftIO (atomically (StmMap.lookup key sessions))
 
--- | Registers a new 'SessionHandle' with the given session id with the
+-- | Registers a new 'SessionHandle' under the given response topic with the
 -- ambient sessions map.
 --
 -- @since 1.0.0
-insertSessionM :: TopicLevel -> SessionHandle -> Session ()
-insertSessionM sid handle = do
+insertSessionM :: TopicName -> SessionHandle -> Session ()
+insertSessionM key handle = do
   sessions <- asks cfgSessions
-  liftIO (atomically (TMap.insert sid handle sessions))
+  liftIO (atomically (StmMap.insert handle key sessions))
 
--- | Frees the 'SessionHandle' with the given session id from the ambient
--- sessions map, if one exists.
+-- | Frees the 'SessionHandle' registered under the given response topic from
+-- the ambient sessions map, if one exists.
 --
 -- @since 1.0.0
-deleteSessionM :: TopicLevel -> Session ()
-deleteSessionM sid = do
+deleteSessionM :: TopicName -> Session ()
+deleteSessionM key = do
   sessions <- asks cfgSessions
-  liftIO (atomically (TMap.delete sid sessions))
+  liftIO (atomically (StmMap.delete key sessions))
 
 -- Session - Logging ------------------------------------------------------------
 
@@ -385,7 +391,10 @@ newWatchdogIO period'sec var = do
 --
 -- @since 1.0.0
 data SessionConfig = SessionConfig
-  { cfgSessions :: TMap TopicLevel SessionHandle
+  { -- | The live sessions, keyed by each session's response topic
+    -- ('Topic.makeResponseTopic'). Every operation on the map, including
+    -- adding or removing a session, is part of the enclosing STM transaction.
+    cfgSessions :: StmMap.Map TopicName SessionHandle
   , cfgLogger :: RemoteClientLogger
   , cfgTopics :: {-# UNPACK #-} !SessionTopic
   , cfgMsgSize :: {-# UNPACK #-} !Word32
@@ -422,7 +431,7 @@ data SessionTopic = SessionTopic
 -- @since 1.0.0
 fromRqtTopic :: TopicName -> TopicName -> Maybe SessionTopic
 fromRqtTopic base topic = do
-  [TopicLevel "grpc", TopicLevel "request", sid, escapedSvc, rpc] <- Topic.stripTopicPrefix base topic
+  [MQTT.topic|grpc/request/+sid/+escapedSvc/+rpc|] <- Topic.topicUnder base topic
 
   let unescapeDots :: Text -> Text
       unescapeDots =

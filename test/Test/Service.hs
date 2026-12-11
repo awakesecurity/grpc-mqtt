@@ -56,7 +56,8 @@ import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..), publishOrThrow)
 import Network.GRPC.MQTT.Logging (Logger (Logger), RemoteClientLogger (logger), defaultRemoteClientLogger)
 import Network.GRPC.MQTT.Logging qualified as GRPC.MQTT.Logging
 import Network.GRPC.MQTT.RemoteClient (runRemoteClient)
-import Network.GRPC.MQTT.Topic (TopicLevel (TopicLevel), (</>))
+import Network.GRPC.MQTT.Topic (TopicLevel (TopicLevel))
+import Network.MQTT ((</>))
 import Network.GRPC.MQTT.Types
   ( MQTTRequest (MQTTBiDiRequest, MQTTReaderRequest),
     MQTTResult (GRPCResult, MQTTError),

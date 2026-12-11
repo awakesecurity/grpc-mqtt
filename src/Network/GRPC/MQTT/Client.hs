@@ -1,5 +1,6 @@
 {-# LANGUAGE BlockArguments #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
@@ -95,6 +96,7 @@ import Network.MQTT
     receive,
   )
 import Network.MQTT qualified as MQTT
+import Network.MQTT.Topic.TH qualified as MQTT
 
 import Proto3.Suite (Enumerated (Enumerated), HasDefault, Message)
 import Proto3.Suite qualified as Proto3
@@ -127,13 +129,12 @@ import Network.GRPC.MQTT.Option (ProtoOptions)
 import Network.GRPC.MQTT.Serial qualified as Serial
 
 import Network.GRPC.MQTT.Topic
-  ( TopicLevel (TopicLevel),
+  ( TopicLevel,
     TopicName,
     exactFilter,
     mkTopicLevel,
     mkTopicName,
     renderTopicName,
-    (</>),
   )
 import Network.GRPC.MQTT.Topic qualified as Topic
 import Network.GRPC.MQTT.Types
@@ -555,7 +556,7 @@ makeMethodRequestTopic baseTopic sid (MethodName nm) =
       methodTopic = mkTopicName . escapeDots . decodeUtf8 . ByteString.drop 1 $ nm
 
       requestPrefix :: TopicName
-      requestPrefix = baseTopic </> TopicLevel "grpc" </> TopicLevel "request" </> sid
+      requestPrefix = baseTopic <> [MQTT.topic|grpc/request/+sid|]
    in case methodTopic of
         Left _ -> throwIO (BadRPCMethodTopicError (decodeUtf8 nm))
-        Right ts -> pure (Topic.appendTopic requestPrefix ts)
+        Right ts -> pure (requestPrefix <> ts)

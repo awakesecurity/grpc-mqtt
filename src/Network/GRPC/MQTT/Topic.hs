@@ -1,3 +1,5 @@
+{-# LANGUAGE QuasiQuotes #-}
+
 -- |
 -- Module      :  Network.GRPC.MQTT.Topic
 -- Copyright   :  (c) Arista Networks, 2022-2023
@@ -11,11 +13,8 @@
 --
 -- @since 1.0.0
 module Network.GRPC.MQTT.Topic
-  ( -- * Joining Topics
-    (</>),
-    appendTopic,
-    stripTopicPrefix,
-    topicLevelTexts,
+  ( -- * Matching Topics
+    topicUnder,
 
     -- * MQTT Topic Templates
     -- $mqtt-topic-templates
@@ -45,8 +44,6 @@ where
 
 ---------------------------------------------------------------------------------
 
-import Data.List (stripPrefix)
-
 import Network.MQTT.Topic
   ( FilterLevel (AnyLevel, Literal),
     TopicFilter (TopicFilter, filterLevels, filterMultiLevel),
@@ -58,50 +55,24 @@ import Network.MQTT.Topic
     mkTopicName,
     renderTopicFilter,
     renderTopicName,
+    stripTopicPrefix,
   )
+import Network.MQTT.Topic.TH qualified as MQTT
 
 import Relude
 
--- Joining Topics ---------------------------------------------------------------
+-- Matching Topics ---------------------------------------------------------------
 
-infixl 5 </>
-
--- | Appends a level to a topic name.
+-- | @'topicUnder' base name@ is the part of @name@ after the levels of @base@,
+-- or 'Nothing' if @name@ does not begin with @base@ or has no levels after it.
+-- Match the result with a @[MQTT.topic|…|]@ pattern to bind its levels.
 --
--- >>> "base/topic" </> TopicLevel "level"
--- "base/topic/level"
+-- >>> topicUnder "base" "base/grpc/session/sid/control"
+-- Just "grpc/session/sid/control"
 --
 -- @since 2.0.0
-(</>) :: TopicName -> TopicLevel -> TopicName
-TopicName levels </> level = TopicName (levels <> pure level)
-
--- | Appends the levels of the second topic name to the first.
---
--- >>> appendTopic "base/topic" "more/levels"
--- "base/topic/more/levels"
---
--- @since 2.0.0
-appendTopic :: TopicName -> TopicName -> TopicName
-appendTopic (TopicName xs) (TopicName ys) = TopicName (xs <> ys)
-
--- | @'stripTopicPrefix' base topic@ is the levels of @topic@ that follow
--- @base@, or 'Nothing' if @topic@ does not begin with the levels of @base@.
---
--- >>> stripTopicPrefix "base" "base/grpc/session"
--- Just ["grpc","session"]
---
--- @since 2.0.0
-stripTopicPrefix :: TopicName -> TopicName -> Maybe [TopicLevel]
-stripTopicPrefix base topic = stripPrefix (levelsOf base) (levelsOf topic)
-
--- | The text of each level of a topic name.
---
--- >>> topicLevelTexts "base/grpc/session"
--- ["base","grpc","session"]
---
--- @since 2.0.0
-topicLevelTexts :: TopicName -> [Text]
-topicLevelTexts = map getTopicLevel . levelsOf
+topicUnder :: TopicName -> TopicName -> Maybe TopicName
+topicUnder base name = TopicName <$> (nonEmpty =<< stripTopicPrefix base name)
 
 levelsOf :: TopicName -> [TopicLevel]
 levelsOf = toList . topicLevels
@@ -120,7 +91,7 @@ levelsOf = toList . topicLevels
 --
 -- @since 1.0.0
 makeRPCMethodTopic :: TopicLevel -> TopicLevel -> TopicName
-makeRPCMethodTopic svc rpc = TopicName (svc :| [rpc])
+makeRPCMethodTopic svc rpc = [MQTT.topic|+svc/+rpc|]
 
 -- | Constructs a session's control topic for a given base topic and session ID.
 --
@@ -130,7 +101,7 @@ makeRPCMethodTopic svc rpc = TopicName (svc :| [rpc])
 --
 -- @since 1.0.0
 makeControlTopic :: TopicName -> TopicLevel -> TopicName
-makeControlTopic base sid = makeResponseTopic base sid </> TopicLevel "control"
+makeControlTopic base sid = base <> [MQTT.topic|grpc/session/+sid/control|]
 
 -- | Constructs a session's request topic for a given base topic, session ID,
 -- service name, and RPC method name.
@@ -141,8 +112,7 @@ makeControlTopic base sid = makeResponseTopic base sid </> TopicLevel "control"
 --
 -- @since 1.0.0
 makeRequestTopic :: TopicName -> TopicLevel -> TopicLevel -> TopicLevel -> TopicName
-makeRequestTopic base sid svc rpc =
-  base </> TopicLevel "grpc" </> TopicLevel "request" </> sid </> svc </> rpc
+makeRequestTopic base sid svc rpc = base <> [MQTT.topic|grpc/request/+sid/+svc/+rpc|]
 
 -- | Constructs a session response topic from the given base topic and session
 -- ID.
@@ -153,7 +123,7 @@ makeRequestTopic base sid svc rpc =
 --
 -- @since 1.0.0
 makeResponseTopic :: TopicName -> TopicLevel -> TopicName
-makeResponseTopic base sid = base </> TopicLevel "grpc" </> TopicLevel "session" </> sid
+makeResponseTopic base sid = base <> [MQTT.topic|grpc/session/+sid|]
 
 -- MQTT Filters -----------------------------------------------------------------
 

@@ -43,10 +43,9 @@ import Proto.Mqtt as Proto
     RemoteErrorExtra (..),
   )
 
-import Control.Exception (ErrorCall, try)
+import Data.List qualified as List
 import Data.Map qualified as M
 import Data.Vector qualified as V
-import GHC.IO.Unsafe (unsafePerformIO)
 import Network.GRPC.HighLevel as HL
   ( GRPCIOError (..),
     MetadataMap (MetadataMap),
@@ -109,13 +108,14 @@ fromMetadataMap (HL.MetadataMap m) = Proto.MetadataMap $ foldMap toVec (M.toAscL
   where
     toVec (k, v) = V.singleton $ MetadataMap_Entry k (V.fromList v)
 
+-- | The gRPC status codes are the integers 0 to 16.
 toStatusCode :: Int32 -> Maybe StatusCode
-toStatusCode = toEnumMaybe . fromIntegral
+toStatusCode n
+  | n >= 0 && n <= maxStatusCode = Just (toEnum (fromIntegral n))
+  | otherwise = Nothing
   where
-    toEnumMaybe x =
-      case unsafePerformIO $ try @ErrorCall (evaluateWHNF (toEnum x)) of
-        Left _ -> Nothing
-        Right sc -> Just sc
+    maxStatusCode :: Int32
+    maxStatusCode = 16
 
 fromStatusCode :: StatusCode -> Int32
 fromStatusCode = fromIntegral . fromEnum
@@ -127,27 +127,31 @@ fromStatusDetails :: StatusDetails -> LText
 fromStatusDetails = decodeUtf8 . unStatusDetails
 
 -- Error conversions
+-- | The call errors, each with the 'RError' it is sent as.
+callErrors :: [(CallError, RError)]
+callErrors =
+  [ (CallOk, RErrorIOGRPCCallOk)
+  , (CallError, RErrorIOGRPCCallError)
+  , (CallErrorNotOnServer, RErrorIOGRPCCallNotOnServer)
+  , (CallErrorNotOnClient, RErrorIOGRPCCallNotOnClient)
+  , (CallErrorAlreadyAccepted, RErrorIOGRPCCallAlreadyAccepted)
+  , (CallErrorAlreadyInvoked, RErrorIOGRPCCallAlreadyInvoked)
+  , (CallErrorNotInvoked, RErrorIOGRPCCallNotInvoked)
+  , (CallErrorAlreadyFinished, RErrorIOGRPCCallAlreadyFinished)
+  , (CallErrorTooManyOperations, RErrorIOGRPCCallTooManyOperations)
+  , (CallErrorInvalidFlags, RErrorIOGRPCCallInvalidFlags)
+  , (CallErrorInvalidMetadata, RErrorIOGRPCCallInvalidMetadata)
+  , (CallErrorInvalidMessage, RErrorIOGRPCCallInvalidMessage)
+  , (CallErrorNotServerCompletionQueue, RErrorIOGRPCCallNotServerCompletionQueue)
+  , (CallErrorBatchTooBig, RErrorIOGRPCCallBatchTooBig)
+  , (CallErrorPayloadTypeMismatch, RErrorIOGRPCCallPayloadTypeMismatch)
+  , (CallErrorCompletionQueueShutdown, RErrorIOGRPCCallCompletionQueueShutdown)
+  ]
+
 toRemoteError :: GRPCIOError -> RemoteError
 toRemoteError ge =
   case ge of
-    GRPCIOCallError ce ->
-      case ce of
-        CallOk -> wrapPlainRCE RErrorIOGRPCCallOk
-        CallError -> wrapPlainRCE RErrorIOGRPCCallError
-        CallErrorNotOnServer -> wrapPlainRCE RErrorIOGRPCCallNotOnServer
-        CallErrorNotOnClient -> wrapPlainRCE RErrorIOGRPCCallNotOnClient
-        CallErrorAlreadyAccepted -> wrapPlainRCE RErrorIOGRPCCallAlreadyAccepted
-        CallErrorAlreadyInvoked -> wrapPlainRCE RErrorIOGRPCCallAlreadyInvoked
-        CallErrorNotInvoked -> wrapPlainRCE RErrorIOGRPCCallNotInvoked
-        CallErrorAlreadyFinished -> wrapPlainRCE RErrorIOGRPCCallAlreadyFinished
-        CallErrorTooManyOperations -> wrapPlainRCE RErrorIOGRPCCallTooManyOperations
-        CallErrorInvalidFlags -> wrapPlainRCE RErrorIOGRPCCallInvalidFlags
-        CallErrorInvalidMetadata -> wrapPlainRCE RErrorIOGRPCCallInvalidMetadata
-        CallErrorInvalidMessage -> wrapPlainRCE RErrorIOGRPCCallInvalidMessage
-        CallErrorNotServerCompletionQueue -> wrapPlainRCE RErrorIOGRPCCallNotServerCompletionQueue
-        CallErrorBatchTooBig -> wrapPlainRCE RErrorIOGRPCCallBatchTooBig
-        CallErrorPayloadTypeMismatch -> wrapPlainRCE RErrorIOGRPCCallPayloadTypeMismatch
-        CallErrorCompletionQueueShutdown -> wrapPlainRCE RErrorIOGRPCCallCompletionQueueShutdown
+    GRPCIOCallError ce -> wrapPlainRCE (fromMaybe RErrorIOGRPCCallError (List.lookup ce callErrors))
     GRPCIOTimeout -> wrapPlainRCE RErrorIOGRPCTimeout
     GRPCIOShutdown -> wrapPlainRCE RErrorIOGRPCShutdown
     GRPCIOShutdownFailure -> wrapPlainRCE RErrorIOGRPCShutdownFailure
@@ -160,42 +164,26 @@ toRemoteError ge =
     wrapRCE errType = RemoteError (Enumerated (Right errType))
     wrapPlainRCE errType = wrapRCE errType "" Nothing
 
+-- | Converts a remote error to the result of a unary call. The GRPC IO failures
+-- are reported as 'ClientIOError', and parse failures as 'ClientErrorNoParse'.
+-- Errors that are not part of the GRPC protocol are reported as 'MQTTError'.
 fromRemoteError :: RemoteError -> MQTTResult streamtype response
-fromRemoteError (RemoteError (Enumerated errType) errMsg errExtra) =
+fromRemoteError err@(RemoteError (Enumerated errType) errMsg errExtra) =
   case errType of
-    Right RErrorIOGRPCCallOk -> wrapGRPCResult $ GRPCIOCallError CallOk
-    Right RErrorIOGRPCCallError -> wrapGRPCResult $ GRPCIOCallError CallError
-    Right RErrorIOGRPCCallNotOnServer -> wrapGRPCResult $ GRPCIOCallError CallErrorNotOnServer
-    Right RErrorIOGRPCCallNotOnClient -> wrapGRPCResult $ GRPCIOCallError CallErrorNotOnClient
-    Right RErrorIOGRPCCallAlreadyAccepted -> wrapGRPCResult $ GRPCIOCallError CallErrorAlreadyAccepted
-    Right RErrorIOGRPCCallAlreadyInvoked -> wrapGRPCResult $ GRPCIOCallError CallErrorAlreadyInvoked
-    Right RErrorIOGRPCCallNotInvoked -> wrapGRPCResult $ GRPCIOCallError CallErrorNotInvoked
-    Right RErrorIOGRPCCallAlreadyFinished -> wrapGRPCResult $ GRPCIOCallError CallErrorAlreadyFinished
-    Right RErrorIOGRPCCallTooManyOperations -> wrapGRPCResult $ GRPCIOCallError CallErrorTooManyOperations
-    Right RErrorIOGRPCCallInvalidFlags -> wrapGRPCResult $ GRPCIOCallError CallErrorInvalidFlags
-    Right RErrorIOGRPCCallInvalidMetadata -> wrapGRPCResult $ GRPCIOCallError CallErrorInvalidMetadata
-    Right RErrorIOGRPCCallInvalidMessage -> wrapGRPCResult $ GRPCIOCallError CallErrorInvalidMessage
-    Right RErrorIOGRPCCallNotServerCompletionQueue -> wrapGRPCResult $ GRPCIOCallError CallErrorNotServerCompletionQueue
-    Right RErrorIOGRPCCallBatchTooBig -> wrapGRPCResult $ GRPCIOCallError CallErrorBatchTooBig
-    Right RErrorIOGRPCCallPayloadTypeMismatch -> wrapGRPCResult $ GRPCIOCallError CallErrorPayloadTypeMismatch
-    Right RErrorIOGRPCCallCompletionQueueShutdown -> wrapGRPCResult $ GRPCIOCallError CallErrorCompletionQueueShutdown
-    Right RErrorIOGRPCTimeout -> wrapGRPCResult GRPCIOTimeout
-    Right RErrorIOGRPCShutdown -> wrapGRPCResult GRPCIOShutdown
-    Right RErrorIOGRPCShutdownFailure -> wrapGRPCResult GRPCIOShutdownFailure
-    Right RErrorIOGRPCBadStatusCode
-      | Just (RemoteErrorExtraStatusCode sc) <- errExtra
-        , Just statusCode <- toStatusCode sc ->
-        wrapGRPCResult $ GRPCIOBadStatusCode statusCode (toStatusDetails errMsg)
-      | otherwise -> MQTTError "Failed to decode BadStatusCodeError"
-    Right RErrorIOGRPCDecode -> wrapGRPCResult $ GRPCIODecodeError (toString errMsg)
-    Right RErrorIOGRPCInternalUnexpectedRecv -> wrapGRPCResult $ GRPCIOInternalUnexpectedRecv (toString errMsg)
-    Right RErrorIOGRPCHandlerException -> wrapGRPCResult $ GRPCIOHandlerException (toString errMsg)
     Right RErrorNoParseBinary -> wrapNoParseResult $ BinaryError errMsg
     Right RErrorNoParseWireType -> wrapNoParseResult $ WireTypeError errMsg
     Right RErrorNoParseEmbedded -> wrapNoParseResult $ EmbeddedError errMsg (handleEmbedded =<< errExtra)
     Right RErrorUnknownError -> MQTTError $ "Unknown error: " <> toStrict errMsg
     Right RErrorMQTTFailure -> MQTTError $ toStrict errMsg
+    Right RErrorIOGRPCBadStatusCode
+      -- A status code that is not valid is reported as an MQTT failure, not
+      -- as a GRPC IO failure.
+      | Just (RemoteErrorExtraStatusCode sc) <- errExtra
+        , Just _ <- toStatusCode sc ->
+        wrapGRPCResult (toGRPCIOError err)
+      | otherwise -> MQTTError "Failed to decode BadStatusCodeError"
     Left _ -> MQTTError $ "Unknown error: " <> toStrict errMsg
+    Right _ -> wrapGRPCResult (toGRPCIOError err)
   where
     wrapGRPCResult = GRPCResult . ClientErrorResponse . ClientIOError
     wrapNoParseResult = GRPCResult . ClientErrorResponse . ClientErrorNoParse
@@ -218,25 +206,11 @@ parseErrorToRCE (EmbeddedError txt m_pe) =
     txt
     (RemoteErrorExtraEmbeddedError . parseErrorToRCE <$> m_pe)
 
+-- | Converts a remote error to the 'GRPCIOError' it was sent for. An error that
+-- is not a GRPC IO failure is reported as a decode or handler exception.
 toGRPCIOError :: RemoteError -> GRPCIOError
 toGRPCIOError (RemoteError (Enumerated errType) errMsg errExtra) =
   case errType of
-    Right RErrorIOGRPCCallOk -> GRPCIOCallError CallOk
-    Right RErrorIOGRPCCallError -> GRPCIOCallError CallError
-    Right RErrorIOGRPCCallNotOnServer -> GRPCIOCallError CallErrorNotOnServer
-    Right RErrorIOGRPCCallNotOnClient -> GRPCIOCallError CallErrorNotOnClient
-    Right RErrorIOGRPCCallAlreadyAccepted -> GRPCIOCallError CallErrorAlreadyAccepted
-    Right RErrorIOGRPCCallAlreadyInvoked -> GRPCIOCallError CallErrorAlreadyInvoked
-    Right RErrorIOGRPCCallNotInvoked -> GRPCIOCallError CallErrorNotInvoked
-    Right RErrorIOGRPCCallAlreadyFinished -> GRPCIOCallError CallErrorAlreadyFinished
-    Right RErrorIOGRPCCallTooManyOperations -> GRPCIOCallError CallErrorTooManyOperations
-    Right RErrorIOGRPCCallInvalidFlags -> GRPCIOCallError CallErrorInvalidFlags
-    Right RErrorIOGRPCCallInvalidMetadata -> GRPCIOCallError CallErrorInvalidMetadata
-    Right RErrorIOGRPCCallInvalidMessage -> GRPCIOCallError CallErrorInvalidMessage
-    Right RErrorIOGRPCCallNotServerCompletionQueue -> GRPCIOCallError CallErrorNotServerCompletionQueue
-    Right RErrorIOGRPCCallBatchTooBig -> GRPCIOCallError CallErrorBatchTooBig
-    Right RErrorIOGRPCCallPayloadTypeMismatch -> GRPCIOCallError CallErrorPayloadTypeMismatch
-    Right RErrorIOGRPCCallCompletionQueueShutdown -> GRPCIOCallError CallErrorCompletionQueueShutdown
     Right RErrorIOGRPCTimeout -> GRPCIOTimeout
     Right RErrorIOGRPCShutdown -> GRPCIOShutdown
     Right RErrorIOGRPCShutdownFailure -> GRPCIOShutdownFailure
@@ -253,4 +227,7 @@ toGRPCIOError (RemoteError (Enumerated errType) errMsg errExtra) =
     Right RErrorNoParseEmbedded -> GRPCIODecodeError (toString errMsg)
     Right RErrorUnknownError -> GRPCIOHandlerException ("Unknown error: " <> toString errMsg)
     Right RErrorMQTTFailure -> GRPCIOHandlerException ("Embeded MQTT error: " <> toString errMsg)
+    Right errType'
+      | Just (ce, _) <- find ((== errType') . snd) callErrors -> GRPCIOCallError ce
+    Right _ -> GRPCIOHandlerException ("Unknown error: " <> toString errMsg)
     Left _ -> GRPCIOHandlerException ("Unknown error: " <> toString errMsg)

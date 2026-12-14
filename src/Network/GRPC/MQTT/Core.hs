@@ -28,6 +28,7 @@ module Network.GRPC.MQTT.Core
     Publisher,
     publishOrThrow,
     mkSequencedPublish,
+    makeRateLimiter,
     readIndexFromProperties,
 
     -- * Subscribing
@@ -46,6 +47,7 @@ import Control.Concurrent.TOrderedQueue (SequenceId (SequenceId, Unordered))
 import Control.Exception (bracket_, throwIO)
 
 import Data.Default (def)
+import Data.ByteString qualified as ByteString
 import Data.List qualified as List
 
 import Data.Time.Clock (DiffTime, NominalDiffTime, diffTimeToPicoseconds)
@@ -104,6 +106,8 @@ import Network.MQTT.Packet.Publish
   )
 import Network.Socket (HostName, PortNumber)
 
+import Network.GRPC.MQTT.RateLimit (RateLimiter, acquireRateLimit, newRateLimiter)
+
 import Relude
 
 import System.Timeout qualified as System
@@ -149,9 +153,10 @@ data MQTTGRPCConfig = MQTTGRPCConfig
     -- 'Network.GRPC.MQTT.Message.Packet.makePacketSender'.
     mqttMsgSizeLimit :: Word32
   , -- | Limit the rate of publishing data to the MQTT broker in bytes per second.
-    -- 4GiB/s is the maximum allowed rate. If a rate larger than 4GiB/s is supplied,
-    -- publishing will still be limited to 4GiB/s
-    -- If this option is not supplied, no rate limit is applied.
+    -- The limit is shared by every publish of the connection and applies to
+    -- every data message, however small. Control messages (heartbeats and
+    -- terminates) are never limited. A rate of zero is rejected with
+    -- 'InvalidRateLimit'. If this option is not supplied, no rate limit is applied.
     mqttPublishRateLimit :: Maybe Natural
   }
 
@@ -276,6 +281,9 @@ data MQTTException
   | -- | The connection to the broker closed for a reason other than a
     -- disconnect by this client.
     ConnectionLost CloseReason
+  | -- | A publish rate limit of this many bytes per second was given. The rate
+    -- must be positive.
+    InvalidRateLimit Natural
   deriving stock (Eq, Show)
 
 -- | @since 2.0.0
@@ -309,14 +317,30 @@ publishOrThrow client topic payload userProperties = do
     Right (Rejected code) -> throwIO (PublishRejected topic code)
     Right _ -> pure ()
 
+-- | Makes a 'RateLimiter' for the given publish rate limit, or 'Nothing' if no
+-- limit was given.
+--
+-- Throws 'InvalidRateLimit' if the rate is zero.
+--
+-- @since 2.0.0
+makeRateLimiter :: MonadIO m => Maybe Natural -> m (Maybe RateLimiter)
+makeRateLimiter = \case
+  Nothing -> pure Nothing
+  Just 0 -> liftIO (throwIO (InvalidRateLimit 0))
+  Just rate -> Just <$> liftIO (newRateLimiter rate)
+
 -- | Returns a MQTT `Publisher` which will annotate each MQTT message with a
 -- sequence number as a user property "i". The sequence number will be incremented
 -- each time a message is published.
-mkSequencedPublish :: MonadIO m => Client -> TopicName -> m Publisher
-mkSequencedPublish client topic = do
+--
+-- Each message waits for its slot in the rate limiter, if one is given, before
+-- it takes a sequence number.
+mkSequencedPublish :: MonadIO m => Client -> Maybe RateLimiter -> TopicName -> m Publisher
+mkSequencedPublish client limiter topic = do
   indexVar <- newTVarIO (0 :: Natural)
 
   let sequencedPublish message = do
+        forM_ limiter \rl -> acquireRateLimit rl (ByteString.length message)
         index <- atomically do
           i <- readTVar indexVar
           writeTVar indexVar (i + 1)

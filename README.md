@@ -92,7 +92,7 @@ Batching can be enabled in one of the following ways:
 1. The `mqttClientFuncs` and `mqttRemoteClientMethodMap` template haskell functions accept a parameter that specifies
    whether batching should be enabled for the generated RPC methods. This is the recommended approach if you do not want
    to modify `.proto` files.
-2. A protocol buffer option `hs_grpc_mqtt_batched_stream` is available for use at the service or method level. Setting
+2. A protocol buffer option `haskell.grpc.mqtt.batched_stream` is available for use at the service or method level. Setting
    this to `true`/`false` will enable/disable batching respectively. The method level option has higher precedence than
    the service level option and the service level option has higher precedence than the template haskell parameter.
    
@@ -101,7 +101,7 @@ Example usage:
 ```proto
 service AddHello {
   /* Enables batching for all methods in this service */
-  option hs_grpc_mqtt_batched_stream = true;
+  option (haskell.grpc.mqtt.batched_stream) = true;
   ...
 }
 ```
@@ -110,7 +110,7 @@ service AddHello {
 service AddHello {
   /* Server Streaming method with batching */
   rpc HelloSSBatch(SSRqt) returns (stream SSRpy) {
-    option hs_grpc_mqtt_batched_stream = true;
+    option (haskell.grpc.mqtt.batched_stream) = true;
   }
 }
 ```

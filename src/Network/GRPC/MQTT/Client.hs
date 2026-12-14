@@ -76,10 +76,11 @@ import Network.GRPC.HighLevel.Client
     WritesDone,
   )
 import Network.GRPC.MQTT.Core
-  ( MQTTException,
+  ( MQTTException (ConnectionLost),
     MQTTGRPCConfig (mqttMsgSizeLimit, mqttPublishRateLimit),
     connectMQTT,
     heartbeatPeriodSeconds,
+    makeRateLimiter,
     mkSequencedPublish,
     publishOrThrow,
     readIndexFromProperties,
@@ -125,6 +126,8 @@ import Network.GRPC.MQTT.Message.Response qualified as Response
 import Network.GRPC.MQTT.Message.Stream qualified as Stream
 
 import Network.GRPC.MQTT.Option (ProtoOptions)
+
+import Network.GRPC.MQTT.RateLimit (RateLimiter)
 
 import Network.GRPC.MQTT.Serial qualified as Serial
 
@@ -172,11 +175,12 @@ data MQTTGRPCClient = MQTTGRPCClient
     mqttLogger :: Logger
   , -- | Maximum size for an MQTT message in bytes
     msgSizeLimit :: Int64
-  , -- | Limit the rate of publishing data in bytes per second.
-    publishRateLimit :: Maybe Natural
+  , -- | Limits the rate of publishing data in bytes per second. Shared by
+    -- every request made through this client.
+    rateLimiter :: Maybe RateLimiter
   , -- | Thread that receives messages from 'mqttClient' and passes each to
     -- the response queue for its topic.
-    dispatcher :: Async ()
+    dispatcher :: Async CloseReason
   }
 
 -- | Connects to the MQTT broker using the supplied 'MQTTConfig' and passes the
@@ -206,7 +210,7 @@ mqttRequest ::
 mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
   logDebug mqttLogger $ "Making gRPC request for method: " <> show nmMethod
 
-  handle handleMQTTException $ do
+  handle handleMQTTException $ guardConnection dispatcher $ do
     sessionId <- makeSessionIdTopic rng
 
     -- Topics
@@ -222,10 +226,10 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
 
       requestTopic <- makeMethodRequestTopic baseTopic sessionId nmMethod
 
-      publish <- mkSequencedPublish mqttClient requestTopic
+      publish <- mkSequencedPublish mqttClient rateLimiter requestTopic
 
       (publishToStream, publishToStreamCompleted) <-
-        Stream.makeStreamBatchSender packetSizeLimit publishRateLimit encodeOptions \message -> do
+        Stream.makeStreamBatchSender packetSizeLimit encodeOptions \message -> do
           logDebug mqttLogger $ "client debug: publishing stream chunk to topic: " <> renderTopicName requestTopic
           publish message
 
@@ -239,14 +243,16 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
       -- Subscribe to response topic
       withSubscription mqttClient (exactFilter responseTopic :| []) $ do
         -- Process request
-        timeoutGRPC timeout do
+        -- Heartbeats cover the upload as well as the response. The server
+        -- cancels a session that has gone quiet, so a request that takes longer
+        -- than a heartbeat period to upload must send heartbeats while it uploads.
+        timeoutGRPC timeout $ withControlSignals (publishControl controlTopic) do
           Request.makeRequestSender
             packetSizeLimit
-            publishRateLimit
             publish
             (Message.toWireEncoded encodeOptions <$> Request.fromMQTTRequest options request)
 
-          withControlSignals (publishControl controlTopic) . exceptToResult $ do
+          exceptToResult do
             case request of
               -- Unary Requests
               MQTTNormalRequest{} ->
@@ -332,6 +338,22 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
       logErr mqttLogger errMsg
       return $ MQTTError errMsg
 
+-- | Runs the action until the connection to the broker closes, and then fails
+-- it with 'ConnectionLost'. The requests in flight therefore fail as soon as
+-- the connection is lost, rather than when their timeouts expire.
+--
+-- The action runs on its own thread, so that it is cancelled, not interrupted,
+-- when the connection closes.
+guardConnection :: Async CloseReason -> IO (MQTTResult s rsp) -> IO (MQTTResult s rsp)
+guardConnection dispatcher action =
+  Async.race (Async.waitCatch dispatcher) action >>= \case
+    Right result -> pure result
+    Left (Right reason) -> throwIO (ConnectionLost reason)
+    Left (Left err)
+      -- The dispatcher is only cancelled by 'disconnectMQTTGRPC'.
+      | isJust (fromException @Async.AsyncCancelled err) -> throwIO (ConnectionLost ClosedByUser)
+      | otherwise -> throwIO err
+
 -- | Creates a response queue, registers it under the given response topic for
 -- the duration of the inner action, and removes it afterwards.
 --
@@ -372,9 +394,11 @@ withControlSignals publishControlMsg =
         (forever (sleep heartbeatPeriodSeconds >> publishControlMsg AuxControlAlive))
         (const action)
 
+    -- A failure to publish the terminate message must not replace the
+    -- exception that ended the request.
     sendTerminateOnException :: IO a -> IO a
     sendTerminateOnException action =
-      action `onException` publishControlMsg AuxControlTerminate
+      action `onException` handleAny (\_ -> pure ()) (publishControlMsg AuxControlTerminate)
 
 -- | Connects to the MQTT broker and creates a 'MQTTGRPCClient'.
 --
@@ -383,6 +407,7 @@ connectMQTTGRPC :: MonadIO io => Logger -> MQTTGRPCConfig -> io MQTTGRPCClient
 connectMQTTGRPC logger cfg = liftIO do
   queues <- newIORef (Map.empty @TopicName @(TOrderedQueue ByteString))
   uuid <- Nonce.new
+  limiter <- makeRateLimiter (mqttPublishRateLimit cfg)
 
   bracketOnError (connectMQTT cfg) disconnect \conn -> do
     thread <- Async.async (dispatchResponses logger conn queues)
@@ -393,7 +418,7 @@ connectMQTTGRPC logger cfg = liftIO do
         , rng = uuid
         , mqttLogger = logger
         , msgSizeLimit = fromIntegral (mqttMsgSizeLimit cfg)
-        , publishRateLimit = mqttPublishRateLimit cfg
+        , rateLimiter = limiter
         , dispatcher = thread
         }
 
@@ -406,20 +431,22 @@ disconnectMQTTGRPC client = liftIO do
   Async.cancel (dispatcher client)
 
 -- | Receives each message from the MQTT client and writes it to the response
--- queue registered for its topic, until the connection closes.
+-- queue registered for its topic, until the connection closes. Returns the
+-- reason the connection closed.
 --
 -- This is the only thread that receives from the client, so it must never
 -- block: writing to a 'TOrderedQueue' does not.
-dispatchResponses :: Logger -> Client -> IORef (Map TopicName (TOrderedQueue ByteString)) -> IO ()
+dispatchResponses :: Logger -> Client -> IORef (Map TopicName (TOrderedQueue ByteString)) -> IO CloseReason
 dispatchResponses logger client queues = loop
   where
-    loop :: IO ()
+    loop :: IO CloseReason
     loop =
       try (receive client) >>= \case
-        Left (ConnectionClosed ClosedByUser) ->
-          logDebug logger "MQTT connection closed by client"
-        Left (ConnectionClosed reason) ->
-          logErr logger ("MQTT connection lost: " <> show reason)
+        Left (ConnectionClosed reason) -> do
+          case reason of
+            ClosedByUser -> logDebug logger "MQTT connection closed by client"
+            _ -> logErr logger ("MQTT connection lost: " <> show reason)
+          pure reason
         Right message -> do
           handleAny onError (dispatch message)
           loop

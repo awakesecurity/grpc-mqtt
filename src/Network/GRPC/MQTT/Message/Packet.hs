@@ -65,11 +65,8 @@ import Relude
 
 import Text.Printf qualified as Text
 
-import Control.Concurrent.STM (check)
-import Data.Bits (Bits)
 import UnliftIO (MonadUnliftIO, throwIO)
-import UnliftIO.Async (race_, replicateConcurrently_)
-import UnliftIO.Concurrent (threadDelay)
+import UnliftIO.Async (replicateConcurrently_)
 
 -- Packet ----------------------------------------------------------------------
 
@@ -211,8 +208,11 @@ maxPacketSize :: Word32
 maxPacketSize = 256 * 2 ^ (20 :: Int) - 128 * 2 ^ (10 :: Int)
 
 -- | Construct a packetized message sender given the maximum size for each
--- packet payload (in bytes), the wire serialization options, and a MQTT publish
--- function.
+-- packet payload (in bytes) and a MQTT publish function.
+--
+-- Rate limiting is the job of the publish function, see
+-- 'Network.GRPC.MQTT.RateLimit'. Every packet goes through it, including the
+-- single packet of a message that fits in one packet.
 --
 -- @since 1.0.0
 makePacketSender ::
@@ -222,45 +222,27 @@ makePacketSender ::
   -- than or equal to 'minPacketSize' and less than 'maxPacketSize'. Otherwise,
   -- a 'PacketSizeError' exception will be thrown.
   Word32 ->
-  -- | Optional rate limit for publishing as bytes per second.
-  Maybe Natural ->
   (ByteString -> m ()) ->
   ByteString ->
   m ()
-makePacketSender packetSizeLimit mRateLimit publish message = do
+makePacketSender packetSizeLimit publish message = do
   unless (isValidPacketSize packetSizeLimit) do
     throwIO (PacketSizeError $ toInteger packetSizeLimit)
 
   if fromIntegral (ByteString.length message) <= maxPayloadSize
-    then do
-      -- Perform a single publish on the current thread in case that the
-      -- @message@ length is less than the maximum payload size.
-      let packet = Packet message 0 1
-      publish (wireWrapPacket' packet)
+    then
+      -- A message that fits in one packet is published on the current thread.
+      publish (wireWrapPacket' (Packet message 0 1))
     else do
       jobIds <- newTVarIO 0
-      bytesAvailable <- newTVarIO 0
 
-      let produceBytes :: m ()
-          produceBytes =
-            case mRateLimit of
-              Nothing -> forever $ threadDelay maxBound
-              Just (naturalToBounded -> rateLimit) -> forever do
-                atomically $ modifyTVar' bytesAvailable (+ rateLimit)
-                threadDelay 1_000_000
-
-      let publishPackets :: m ()
-          publishPackets = do
-            caps <- liftIO getNumCapabilities
-            replicateConcurrently_ caps $ fix \next -> do
-              atomically (takeJobId bytesAvailable jobIds) >>= \case
-                Nothing -> pure ()
-                Just jobid -> do
-                  let packet = makePacket jobid
-                  publish (wireWrapPacket' packet)
-                  next
-
-      race_ produceBytes publishPackets
+      caps <- liftIO getNumCapabilities
+      replicateConcurrently_ caps $ fix \next -> do
+        atomically (takeJobId jobIds) >>= \case
+          Nothing -> pure ()
+          Just jobid -> do
+            publish (wireWrapPacket' (makePacket jobid))
+            next
   where
     maxPayloadSize :: Word32
     maxPayloadSize = max (packetSizeLimit - minPacketSize) 1
@@ -268,19 +250,12 @@ makePacketSender packetSizeLimit mRateLimit publish message = do
     njobs :: Word32
     njobs = quotInf (fromIntegral $ ByteString.length message) maxPayloadSize
 
-    takeJobId :: TVar Word32 -> TVar Word32 -> STM (Maybe Word32)
-    takeJobId bytesAvailable jobs = do
-      when (isJust mRateLimit) $ takeBytes bytesAvailable
+    takeJobId :: TVar Word32 -> STM (Maybe Word32)
+    takeJobId jobs = do
       jobid <- readTVar jobs
       if jobid < njobs
         then writeTVar jobs (1 + jobid) $> Just jobid
         else pure Nothing
-
-    takeBytes :: TVar Word32 -> STM ()
-    takeBytes bytesAvailable = do
-      nBytes <- readTVar bytesAvailable
-      check $ nBytes >= maxPayloadSize
-      modifyTVar' bytesAvailable (subtract maxPayloadSize)
 
     -- Takes the i-th @size@ length chunk of the 'ByteString' @bytes@.
     sliceBytes :: Word32 -> ByteString
@@ -298,8 +273,6 @@ takePayload n = ByteString.take (fromIntegral n)
 dropPayload :: Word32 -> ByteString -> ByteString
 dropPayload n = ByteString.drop (fromIntegral n)
 
-naturalToBounded :: (Bounded a, Integral a, Bits a) => Natural -> a
-naturalToBounded = fromMaybe maxBound . toIntegralSized
 
 -- PacketInfo - Query ----------------------------------------------------------
 

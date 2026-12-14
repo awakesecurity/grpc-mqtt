@@ -95,6 +95,7 @@ library
     Network.GRPC.MQTT.Option.CLevel
     Network.GRPC.MQTT.Proto
     Network.GRPC.MQTT.Proto.TH
+    Network.GRPC.MQTT.RateLimit
     Network.GRPC.MQTT.RemoteClient
     Network.GRPC.MQTT.RemoteClient.Session
     Network.GRPC.MQTT.Serial
@@ -168,12 +169,14 @@ test-suite test
     Test.Network.GRPC.MQTT.Message.Request
     Test.Network.GRPC.MQTT.Message.Stream
     Test.Network.GRPC.MQTT.Message.Utils
+    Test.Network.GRPC.MQTT.RateLimit
     Test.Network.GRPC.MQTT.Option
     Test.Network.GRPC.MQTT.Option.CLevel
     Test.Network.GRPC.MQTT.Option.Gen
     Test.Network.GRPC.MQTT.Serial
     Test.Network.GRPC.MQTT.TOrderedQueue
     Test.Network.GRPC.MQTT.Topic
+    Test.Network.GRPC.MQTT.Wrapping
     Test.Proto.Clients
     Test.Proto.RemoteClients
     Test.Proto.Service

@@ -17,7 +17,7 @@ import Test.Tasty.HUnit (assertFailure, (@?=))
 
 import Control.Concurrent.Async (Async)
 import Control.Concurrent.Async qualified as Async
-import Control.Exception (throwIO, try)
+import Control.Exception (bracket, throwIO, try)
 
 import Data.Sequence qualified as Seq
 import GHC.IO.Exception (userError)
@@ -52,12 +52,14 @@ import Test.Suite.Fixture qualified as Suite
 
 import Network.GRPC.MQTT.Client (MQTTGRPCClient, withMQTTGRPCClient)
 import Network.GRPC.MQTT.Client qualified as GRPC.MQTT.Client
-import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..), publishOrThrow)
+import Network.GRPC.MQTT (emptyClientId)
+import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..), connectMQTT, publishOrThrow, withSubscription)
 import Network.GRPC.MQTT.Logging (Logger (Logger), RemoteClientLogger (logger), defaultRemoteClientLogger)
 import Network.GRPC.MQTT.Logging qualified as GRPC.MQTT.Logging
 import Network.GRPC.MQTT.RemoteClient (runRemoteClient)
-import Network.GRPC.MQTT.Topic (TopicLevel (TopicLevel))
-import Network.MQTT ((</>))
+import Network.GRPC.MQTT.Topic (TopicLevel (TopicLevel), makeControlFilter)
+import Network.MQTT (disconnect, receive, (</>))
+import System.Timeout qualified as System
 import Network.GRPC.MQTT.Types
   ( MQTTRequest (MQTTBiDiRequest, MQTTReaderRequest),
     MQTTResult (GRPCResult, MQTTError),
@@ -78,6 +80,8 @@ import Proto.Service
         testServiceBatchServerStreamCall,
         testServiceBiDiStreamCall,
         testServiceClientStreamCall,
+        testServiceCompressClientStreamCall,
+        testServiceCompressServerStreamCall,
         testServiceServerStreamCall,
         testServicenormalCall
       ),
@@ -88,6 +92,7 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID
 
 import Data.Map.Strict qualified as Map
+
 
 --------------------------------------------------------------------------------
 
@@ -100,6 +105,8 @@ tests =
     , after Test.AllSucceed "ClientStream" testTreeServerStream
     , after Test.AllSucceed "ServerStream" testTreeBiDiStream
     , after Test.AllSucceed "BiDiStream" testTreeErrors
+    , after Test.AllFinish "Errors" testTreeCompression
+    , after Test.AllFinish "Compressed" testTreeHeartbeat
     ]
 
 withTestService :: (Async () -> IO a) -> Fixture a
@@ -301,6 +308,90 @@ testBatchBiDiStreamCall = do
   rsp <- makeMethodCall testServiceBatchBiDiStreamCall rqt
 
   checkBiDiStreamResponse rsp
+
+--------------------------------------------------------------------------------
+
+-- | Client and remote compression levels are set independently. These calls
+-- set only one side, so the compressed direction must be decoded with the
+-- options of the sender (regression: client-streaming decode options).
+testTreeCompression :: TestTree
+testTreeCompression =
+  testGroup
+    "Compressed"
+    [ Suite.testFixture "Test.Service.Compressed.ClientOnly" testCompressClientStreamCall
+    , after
+        Test.AllFinish
+        "Test.Service.Compressed.ClientOnly"
+        (Suite.testFixture "Test.Service.Compressed.ServerOnly" testCompressServerStreamCall)
+    ]
+
+testCompressClientStreamCall :: Fixture ()
+testCompressClientStreamCall = do
+  -- Each reply is 4kB of repeated text, which zstandard really compresses. Tiny
+  -- payloads are stored as raw blocks and would pass even if decoded wrongly.
+  let replies = replicate 5 (Message.BiDiRequestReply (toLText (replicate 4096 'a')))
+  let rqt = GRPC.MQTT.MQTTWriterRequest 5 mempty (replyStreamHandler replies)
+  rsp <- makeMethodCall testServiceCompressClientStreamCall rqt
+
+  checkClientStreamResponse [Message.OneInt (5 * 4096)] rsp
+
+replyStreamHandler :: [BiDiRequestReply] -> GRPC.Client.StreamSend BiDiRequestReply -> IO ()
+replyStreamHandler replies send =
+  forM_ replies \reply -> do
+    send reply
+
+testCompressServerStreamCall :: Fixture ()
+testCompressServerStreamCall = do
+  buffer <- liftIO $ newIORef Seq.empty
+
+  -- A 4kB name makes each reply large and compressible.
+  let name = toLText (replicate 4096 'a')
+  let msg = Message.StreamRequest name 5
+  let rqt = MQTTReaderRequest msg 30 mempty (serverStreamHandler buffer)
+  rsp <- makeMethodCall testServiceCompressServerStreamCall rqt
+
+  let expected :: Seq StreamReply
+      expected = fmap (\(n :: Int) -> Message.StreamReply (name <> show n)) (Seq.fromList [1 .. 5])
+   in checkServerStreamResponse rsp expected buffer
+
+--------------------------------------------------------------------------------
+
+-- | A request whose upload takes longer than one heartbeat period must send
+-- heartbeats while it uploads. Otherwise the remote client cancels the session
+-- after its watchdog period, before the upload finishes.
+testTreeHeartbeat :: TestTree
+testTreeHeartbeat =
+  testGroup
+    "Heartbeat"
+    [ Suite.testFixture "Test.Service.Heartbeat.SlowUpload" testSlowUploadHeartbeat
+    ]
+
+testSlowUploadHeartbeat :: Fixture ()
+testSlowUploadHeartbeat = do
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+
+  -- A 260kB metadata value is more than one packet and, at 20kB/s, takes
+  -- about 13 seconds to upload. The heartbeat period is 10 seconds.
+  let slowConfig = clientConfig{mqttPublishRateLimit = Just 20_000}
+  let subscriberConfig = clientConfig{clientId = emptyClientId}
+  let bigMetadata = GRPC.Client.MetadataMap (Map.fromList [("big-key", [ByteString.replicate 260_000 0x41])])
+  let rqt = GRPC.MQTT.MQTTNormalRequest (Message.TwoInts 1 2) 60 bigMetadata
+
+  firstHeartbeat <- liftIO newEmptyMVar
+
+  seen <- liftIO $ bracket (connectMQTT subscriberConfig) disconnect \subscriber ->
+    withSubscription subscriber (makeControlFilter baseTopic :| []) do
+      Async.withAsync (forever (receive subscriber >> void (tryPutMVar firstHeartbeat ()))) \_ ->
+        withMQTTGRPCClient logger slowConfig \client ->
+          Async.withAsync (void (testServicenormalCall (testServiceMqttClient client baseTopic) rqt)) \_ ->
+            System.timeout 12_000_000 (takeMVar firstHeartbeat)
+
+  liftIO $ seen @?= Just ()
+  where
+    logger :: Logger
+    logger = Logger print GRPC.MQTT.Logging.Silent
+
 
 --------------------------------------------------------------------------------
 

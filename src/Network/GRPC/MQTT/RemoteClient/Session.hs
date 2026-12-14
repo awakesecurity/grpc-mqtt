@@ -60,7 +60,7 @@ module Network.GRPC.MQTT.RemoteClient.Session
         cfgLogger,
         cfgTopics,
         cfgMsgSize,
-        cfgRateLimit,
+        cfgShutdown,
         cfgMethods,
         cfgPublisher
       ),
@@ -98,7 +98,10 @@ import Network.MQTT.Topic.TH qualified as MQTT
 import StmContainers.Map qualified as StmMap
 
 import UnliftIO.Async (async, race_)
-import UnliftIO.Exception (finally)
+import UnliftIO.Exception (catch, finally, throwIO)
+
+import Control.Concurrent.STM (orElse)
+import Control.Exception (SomeAsyncException)
 
 import Relude
 
@@ -179,10 +182,22 @@ deliverToSession packet k = do
     writeTOrderedQueue (hdlRqtQueue handle) packet
     pure isNew
   when isNew do
-    let terminated :: Session ()
-        terminated = liftIO (atomically (readTMVar (hdlTerminate fresh)))
+    shutdown <- asks cfgShutdown
+    let stopped :: Session ()
+        stopped = liftIO (atomically (readTMVar (hdlTerminate fresh) `orElse` readTMVar shutdown))
     void $ async do
-      race_ (k fresh) terminated `finally` deleteSessionM sessionKey
+      ( race_ (k fresh) stopped >> logDebug "session" "ended"
+          `catch` logSessionFailure
+        )
+        `finally` deleteSessionM sessionKey
+  where
+    -- A failure of the session's handler is logged, since nothing else
+    -- waits for the session's thread. Asynchronous exceptions, such as the
+    -- cancellation of a session at shutdown, are not failures and propagate.
+    logSessionFailure :: SomeException -> Session ()
+    logSessionFailure err
+      | isJust (fromException @SomeAsyncException err) = throwIO err
+      | otherwise = logError "session" ("failed: " <> show err)
 
 -- | Querys the ambient sessions map for the session with the given response
 -- topic.
@@ -398,9 +413,11 @@ data SessionConfig = SessionConfig
   , cfgLogger :: RemoteClientLogger
   , cfgTopics :: {-# UNPACK #-} !SessionTopic
   , cfgMsgSize :: {-# UNPACK #-} !Word32
-  , cfgRateLimit :: Maybe Natural
   , cfgMethods :: MethodMap
   , cfgPublisher :: Publisher
+  , -- | Filled when the remote client stops. Sessions still running then are
+    -- stopped, as if they had been terminated.
+    cfgShutdown :: TMVar ()
   }
   deriving (Generic)
 

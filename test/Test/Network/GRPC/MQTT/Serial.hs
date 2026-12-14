@@ -104,15 +104,15 @@ testDiffRemote :: Property
 testDiffRemote = property do
   options <- forAll Option.Gen.protoOptions
   diffWireOptions
-    (Serial.makeClientEncodeOptions options)
-    (Serial.makeClientDecodeOptions options)
+    (Serial.makeRemoteEncodeOptions options)
+    (Serial.makeRemoteDecodeOptions options)
 
 testDiffClient :: Property
 testDiffClient = property do
   options <- forAll Option.Gen.protoOptions
   diffWireOptions
-    (Serial.makeRemoteEncodeOptions options)
-    (Serial.makeRemoteDecodeOptions options)
+    (Serial.makeClientEncodeOptions options)
+    (Serial.makeClientDecodeOptions options)
 
 -- Test Labels -----------------------------------------------------------------
 

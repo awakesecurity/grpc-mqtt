@@ -90,7 +90,7 @@ import Network.MQTT
     Subscription (Subscription),
     SubscriptionFilter (PlainFilter),
     TopicFilter,
-    TopicName,
+    Topic,
     Transport (..),
     WillProperties,
     connect,
@@ -137,7 +137,7 @@ data MQTTGRPCConfig = MQTTGRPCConfig
     -- nothing else has been sent for this long.
     keepAlive :: KeepAlive
   , -- | Will message the broker publishes if the connection is lost.
-    will :: Maybe (Message TopicName WillProperties)
+    will :: Maybe (Message Topic WillProperties)
   , -- | User name sent in CONNECT.
     userName :: Maybe Text
   , -- | Password sent in CONNECT.
@@ -271,9 +271,9 @@ data MQTTException
   = -- | The broker did not accept the connection.
     ConnectFailed ConnectError
   | -- | A PUBLISH to the topic could not be sent.
-    PublishFailed TopicName LocalError
+    PublishFailed Topic LocalError
   | -- | The broker answered a PUBLISH to the topic with a failure reason code.
-    PublishRejected TopicName ReasonCode
+    PublishRejected Topic ReasonCode
   | -- | A SUBSCRIBE could not be sent.
     SubscribeFailed LocalError
   | -- | The broker refused a subscription to each of these filters.
@@ -301,9 +301,9 @@ type Publisher = ByteString -> IO ()
 -- 'PublishRejected' if the broker refused it.
 --
 -- @since 2.0.0
-publishOrThrow :: Client -> TopicName -> ByteString -> [(Text, Text)] -> IO ()
+publishOrThrow :: Client -> Topic -> ByteString -> [(Text, Text)] -> IO ()
 publishOrThrow client topic payload userProperties = do
-  let message :: Message TopicName PublishProperties
+  let message :: Message Topic PublishProperties
       message =
         Message
           { messageTopic = topic
@@ -335,7 +335,7 @@ makeRateLimiter = \case
 --
 -- Each message waits for its slot in the rate limiter, if one is given, before
 -- it takes a sequence number.
-mkSequencedPublish :: MonadIO m => Client -> Maybe RateLimiter -> TopicName -> m Publisher
+mkSequencedPublish :: MonadIO m => Client -> Maybe RateLimiter -> Topic -> m Publisher
 mkSequencedPublish client limiter topic = do
   indexVar <- newTVarIO (0 :: Natural)
 

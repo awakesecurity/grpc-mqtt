@@ -46,7 +46,8 @@ module Network.GRPC.MQTT.RemoteClient.Session
       ( SessionHandle,
         hdlRqtQueue,
         hdlHeartbeat,
-        hdlTerminate
+        hdlTerminate,
+        hdlClosed
       ),
     terminateSession,
 
@@ -116,14 +117,14 @@ import Control.Concurrent.TOrderedQueue
     writeTOrderedQueue,
   )
 
-import Network.GRPC.MQTT.Core (Publisher)
+import Network.GRPC.MQTT.Core (Publisher, heartbeatPeriodSeconds)
 import Network.GRPC.MQTT.Logging (Logger (..), RemoteClientLogger (..))
 import Network.GRPC.MQTT.Logging qualified as Logging
 import Network.GRPC.MQTT.Message (Request)
 import Network.GRPC.MQTT.Topic
   ( TopicFilter,
     TopicLevel (TopicLevel, getTopicLevel),
-    TopicName,
+    Topic,
     renderTopicName,
   )
 import Network.GRPC.MQTT.Topic qualified as Topic
@@ -164,8 +165,11 @@ runSessionIO session = runReaderT (unSession session)
 -- second packet for a new session always finds the session, instead of
 -- starting another one.
 --
--- The 'SessionHandle' is freed from the sessions map once the inner function
--- yields a result, or once the session is ended with 'terminateSession'.
+-- Once the inner function yields a result or fails, the 'SessionHandle' is
+-- closed, and it is freed from the sessions map when the session's client has
+-- sent no heartbeat for three heartbeat periods. A packet delivered to a
+-- closed session is dropped. A session ended with 'terminateSession', or by
+-- the remote client stopping, is freed at once.
 --
 -- @since 2.0.0
 deliverToSession :: Sequenced ByteString -> (SessionHandle -> Session ()) -> Session ()
@@ -173,21 +177,35 @@ deliverToSession packet k = do
   sessions <- asks cfgSessions
   sessionKey <- askResponseTopic
   fresh <- liftIO newSessionHandleIO
-  isNew <- liftIO $ atomically do
+  (isNew, isClosed) <- liftIO $ atomically do
     (isNew, handle) <-
       StmMap.focus
         (Focus.cases ((True, fresh), Focus.Set fresh) \existing -> ((False, existing), Focus.Leave))
         sessionKey
         sessions
-    writeTOrderedQueue (hdlRqtQueue handle) packet
-    pure isNew
+    isClosed <- readTVar (hdlClosed handle)
+    unless isClosed (writeTOrderedQueue (hdlRqtQueue handle) packet)
+    pure (isNew, isClosed)
+  when isClosed do
+    logDebug "session" "dropped a packet that arrived after the session ended"
   when isNew do
     shutdown <- asks cfgShutdown
     let stopped :: Session ()
         stopped = liftIO (atomically (readTMVar (hdlTerminate fresh) `orElse` readTMVar shutdown))
+
+    -- Once its handler has ended, the session stays registered, closed, for
+    -- as long as its client sends heartbeats. A packet that arrives late is
+    -- then dropped, instead of starting a session that would wait forever
+    -- for the start of a request. A session that was told to stop does not
+    -- linger: 'stopped' has already happened.
+    let linger :: Session ()
+        linger = do
+          liftIO (atomically (writeTVar (hdlClosed fresh) True))
+          race_ (liftIO (newWatchdogIO (3 * heartbeatPeriodSeconds) (hdlHeartbeat fresh))) stopped
+
     void $ async do
-      ( race_ (k fresh) stopped >> logDebug "session" "ended"
-          `catch` logSessionFailure
+      ( ((race_ (k fresh) stopped >> logDebug "session" "ended") `catch` logSessionFailure)
+          >> linger
         )
         `finally` deleteSessionM sessionKey
   where
@@ -203,7 +221,7 @@ deliverToSession packet k = do
 -- topic.
 --
 -- @since 1.0.0
-lookupSessionM :: TopicName -> Session (Maybe SessionHandle)
+lookupSessionM :: Topic -> Session (Maybe SessionHandle)
 lookupSessionM key = do
   sessions <- asks cfgSessions
   liftIO (atomically (StmMap.lookup key sessions))
@@ -212,7 +230,7 @@ lookupSessionM key = do
 -- ambient sessions map.
 --
 -- @since 1.0.0
-insertSessionM :: TopicName -> SessionHandle -> Session ()
+insertSessionM :: Topic -> SessionHandle -> Session ()
 insertSessionM key handle = do
   sessions <- asks cfgSessions
   liftIO (atomically (StmMap.insert handle key sessions))
@@ -221,7 +239,7 @@ insertSessionM key handle = do
 -- the ambient sessions map, if one exists.
 --
 -- @since 1.0.0
-deleteSessionM :: TopicName -> Session ()
+deleteSessionM :: Topic -> Session ()
 deleteSessionM key = do
   sessions <- asks cfgSessions
   liftIO (atomically (StmMap.delete key sessions))
@@ -307,7 +325,7 @@ askMethodKey = do
 -- | TODO
 --
 -- @since 1.0.0
-askMethodTopic :: Session TopicName
+askMethodTopic :: Session Topic
 askMethodTopic =
   Topic.makeRPCMethodTopic
     <$> asks (topicSvc . cfgTopics)
@@ -316,7 +334,7 @@ askMethodTopic =
 -- | TODO
 --
 -- @since 1.0.0
-askRequestTopic :: Session TopicName
+askRequestTopic :: Session Topic
 askRequestTopic =
   Topic.makeRequestTopic
     <$> asks (topicBase . cfgTopics)
@@ -327,7 +345,7 @@ askRequestTopic =
 -- | TODO
 --
 -- @since 1.0.0
-askResponseTopic :: Session TopicName
+askResponseTopic :: Session Topic
 askResponseTopic =
   Topic.makeResponseTopic
     <$> asks (topicBase . cfgTopics)
@@ -362,6 +380,9 @@ data SessionHandle = SessionHandle
     hdlHeartbeat :: TMVar ()
   , -- | Filled to end the session; see 'terminateSession'.
     hdlTerminate :: TMVar ()
+  , -- | Whether the session's handler has ended. The packets of a closed
+    -- session are dropped.
+    hdlClosed :: TVar Bool
   }
 
 -- | Constructs a new 'SessionHandle'.
@@ -373,6 +394,7 @@ newSessionHandleIO =
     <$> newTOrderedQueueIO
     <*> newTMVarIO ()
     <*> newEmptyTMVarIO
+    <*> newTVarIO False
 
 -- | Ends the session: its thread is cancelled and its handle freed from the
 -- sessions map. This does not wait for the session's thread to finish.
@@ -409,7 +431,7 @@ data SessionConfig = SessionConfig
   { -- | The live sessions, keyed by each session's response topic
     -- ('Topic.makeResponseTopic'). Every operation on the map, including
     -- adding or removing a session, is part of the enclosing STM transaction.
-    cfgSessions :: StmMap.Map TopicName SessionHandle
+    cfgSessions :: StmMap.Map Topic SessionHandle
   , cfgLogger :: RemoteClientLogger
   , cfgTopics :: {-# UNPACK #-} !SessionTopic
   , cfgMsgSize :: {-# UNPACK #-} !Word32
@@ -429,7 +451,7 @@ data SessionConfig = SessionConfig
 --
 -- @since 1.0.0
 data SessionTopic = SessionTopic
-  { topicBase :: !TopicName
+  { topicBase :: !Topic
   , topicSid :: {-# UNPACK #-} !TopicLevel
   , topicSvc :: {-# UNPACK #-} !TopicLevel
   , topicRpc :: {-# UNPACK #-} !TopicLevel
@@ -446,7 +468,7 @@ data SessionTopic = SessionTopic
 -- Just (SessionTopic {topicBase = "base", topicSid = "sid", topicSvc = "my.service", topicRpc = "Method"})
 --
 -- @since 1.0.0
-fromRqtTopic :: TopicName -> TopicName -> Maybe SessionTopic
+fromRqtTopic :: Topic -> Topic -> Maybe SessionTopic
 fromRqtTopic base topic = do
   [MQTT.topic|grpc/request/+sid/+escapedSvc/+rpc|] <- Topic.topicUnder base topic
 

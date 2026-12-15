@@ -293,6 +293,10 @@ testTreeBiDiStream =
         Test.AllSucceed
         "Test.Service.BiDiStream.Unbatched"
         (Suite.testFixture "Batched" testBatchBiDiStreamCall)
+    , after
+        Test.AllSucceed
+        "BiDiStream.Batched"
+        (Suite.testFixture "Test.Service.BiDiStream.NoWritesDone" testBiDiNoWritesDone)
     ]
 
 testBiDiStreamCall :: Fixture ()
@@ -306,6 +310,22 @@ testBatchBiDiStreamCall :: Fixture ()
 testBatchBiDiStreamCall = do
   let rqt = MQTTBiDiRequest 10 mempty bidiStreamHandler
   rsp <- makeMethodCall testServiceBatchBiDiStreamCall rqt
+
+  checkBiDiStreamResponse rsp
+
+-- | A stream handler that returns without calling 'WritesDone' must still end
+-- the client's stream. Otherwise the remote client waits for the end of the
+-- stream, the client waits for the response, and the call times out.
+testBiDiNoWritesDone :: Fixture ()
+testBiDiNoWritesDone = do
+  let rqt = MQTTBiDiRequest 10 mempty \_ recv send _done -> do
+        sent <- send (Message.BiDiRequestReply "Alice")
+        whenLeft_ sent \err -> error (show err)
+        echoed <- recv
+        case echoed of
+          Right (Just _) -> pure ()
+          other -> error (show other)
+  rsp <- makeMethodCall testServiceBiDiStreamCall rqt
 
   checkBiDiStreamResponse rsp
 
@@ -408,12 +428,16 @@ testTreeErrors =
 
       cleanup :: TestTree
       cleanup = Suite.testFixture "Test.Service.Errors.QueueCleanup" testResponseQueueCleanup
+
+      failure :: TestTree
+      failure = Suite.testFixture "Test.Service.Errors.HandlerFailure" testHandlerFailure
    in testGroup
         "Test.Service.Errors"
         [ timeout
         , after Test.AllSucceed "Errors.Timeout" missing
         , after Test.AllSucceed "Errors.Missing" malform
         , after Test.AllSucceed "Errors.Malform" cleanup
+        , after Test.AllFinish "Errors.QueueCleanup" failure
         ]
 
 testClientTimeout :: Fixture ()
@@ -477,6 +501,39 @@ testMissingClientMethod = do
 
     expectation :: GRPC.Client.ClientError
     expectation = GRPC.Client.ClientIOError (GRPC.GRPCIOCallError GRPC.Unsafe.CallError)
+
+-- | An exception thrown by a remote client's handler is sent to the client as
+-- an error. The client must not wait for a response until its timeout.
+testHandlerFailure :: Fixture ()
+testHandlerFailure = do
+  configGRPC <- Suite.askConfigClientGRPC
+  remoteConfig <- Suite.askRemoteConfigMQTT
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+
+  let boom :: GRPC.MQTT.ClientHandler
+      boom = GRPC.MQTT.ClientUnaryHandler \_ _ _ -> throwIO (userError "boom")
+
+  rsp <- withTestService \_ -> do
+    withGRPCClient configGRPC \clientGRPC -> do
+      methods <- testServiceRemoteClientMethodMap clientGRPC
+      let remoteClient = runRemoteClient rcLogger remoteConfig baseTopic (boom <$ methods)
+      Async.withAsync remoteClient \_ -> do
+        sleep remoteClientWaitSecs
+        withMQTTGRPCClient logger clientConfig \clientMQTT -> do
+          let rqt = GRPC.MQTT.MQTTNormalRequest (Message.TwoInts 5 10) 10 mempty
+          testServicenormalCall (testServiceMqttClient clientMQTT baseTopic) rqt
+
+  liftIO case rsp of
+    MQTTError err -> err @?= "user error (boom)"
+    GRPCResult (ClientNormalResponse result _ _ _ _) -> assertFailure (show result)
+    GRPCResult (ClientErrorResponse err) -> assertFailure (show err)
+  where
+    logger :: Logger
+    logger = Logger print GRPC.MQTT.Logging.Silent
+
+    rcLogger :: RemoteClientLogger
+    rcLogger = defaultRemoteClientLogger{logger = logger}
 
 testMalformedMessage :: Fixture ()
 testMalformedMessage = do

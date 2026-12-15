@@ -22,6 +22,7 @@ where
 
 ---------------------------------------------------------------------------------
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async qualified as Async
 
 import Control.Concurrent.TOrderedQueue
@@ -61,7 +62,8 @@ import Relude hiding (reader)
 
 import StmContainers.Map qualified as StmMap
 
-import UnliftIO.Async (concurrently_)
+import UnliftIO.Async (race_)
+import UnliftIO.Exception qualified as UnliftIO
 
 ---------------------------------------------------------------------------------
 
@@ -113,7 +115,7 @@ import Network.GRPC.MQTT.Serial (WireDecodeOptions, WireEncodeOptions)
 import Network.GRPC.MQTT.Serial qualified as Serial
 import Network.GRPC.MQTT.Topic
   ( TopicLevel (getTopicLevel),
-    TopicName,
+    Topic,
     makeControlFilter,
     makeRequestFilter,
     makeResponseTopic,
@@ -139,7 +141,7 @@ runRemoteClient ::
   -- | Configuration to establish an MQTT connection
   MQTTGRPCConfig ->
   -- | Base topic for messages
-  TopicName ->
+  Topic ->
   -- | GRPC method handlers
   MethodMap ->
   IO ()
@@ -158,7 +160,7 @@ runRemoteClientWithConnect ::
   -- | MQTT configuration
   MQTTGRPCConfig ->
   -- | Base topic for messages
-  TopicName ->
+  Topic ->
   -- | GRPC method handlers
   MethodMap ->
   IO ()
@@ -186,7 +188,7 @@ runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logge
           handleGateway gateway client message
           receiveLoop gateway client
 
-    handleGateway :: Gateway -> Client -> MQTT.Message TopicName PublishProperties -> IO ()
+    handleGateway :: Gateway -> Client -> MQTT.Message Topic PublishProperties -> IO ()
     handleGateway gateway client message = do
       let topic = MQTT.messageTopic message
       let msg = getPayload (MQTT.messagePayload message)
@@ -237,14 +239,14 @@ runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logge
 -- | The state shared by the receive loop and the sessions it starts.
 data Gateway = Gateway
   { -- | The live sessions, keyed by response topic.
-    gwSessions :: StmMap.Map TopicName SessionHandle
+    gwSessions :: StmMap.Map Topic SessionHandle
   , -- | The publish rate limiter shared by the sessions' publishes.
     gwLimiter :: Maybe RateLimiter
   , -- | Filled when the receive loop ends, to stop every session.
     gwShutdown :: TMVar ()
   }
 
-subRemoteClient :: Client -> TopicName -> IO ()
+subRemoteClient :: Client -> Topic -> IO ()
 subRemoteClient client baseTopic =
   subscribeOrThrow client (makeRequestFilter baseTopic :| [makeControlFilter baseTopic])
 
@@ -303,7 +305,7 @@ handleRequest handle = do
       method <- askMethodTopic
       Session.logRequest (renderTopicName method) request
 
-      dispatchClientHandler \case
+      reportHandlerFailure encodeOptions $ dispatchClientHandler \case
         ClientUnaryHandler k -> do
           result <- liftIO (k message timeout metadata)
           publishClientResponse encodeOptions result
@@ -325,8 +327,22 @@ handleRequest handle = do
                 publishPackets (toStrict $ wireEncodeMetadataMap ms)
                 let reader = makeServerStreamReader encodeOptions recv
                     sender = makeServerStreamSender queue encodeOptions decodeOptions send done
-                 in concurrently_ sender reader
+                 in -- The call ends when the server's stream does, even if
+                    -- the client has not ended its own stream: the sender
+                    -- would otherwise wait for it forever.
+                    race_ (sender >> liftIO (forever (threadDelay maxBound))) reader
           publishClientResponse encodeOptions result
+
+-- | Runs a request's handler. If it throws a synchronous exception, the
+-- exception is published to the client as a 'RemoteError' and then rethrown,
+-- so that the client does not wait for a response until its timeout.
+reportHandlerFailure :: WireEncodeOptions -> Session () -> Session ()
+reportHandlerFailure options action =
+  action `UnliftIO.catchAny` \err -> do
+    -- A failure to publish the error must not replace the handler's exception.
+    UnliftIO.handleAny (\_ -> pure ()) do
+      publishRemoteError options (Wrapping.remoteError (toLText (displayException err)))
+    UnliftIO.throwIO err
 
 dispatchClientHandler :: (ClientHandler -> Session ()) -> Session ()
 dispatchClientHandler k = do

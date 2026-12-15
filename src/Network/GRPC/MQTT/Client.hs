@@ -133,9 +133,9 @@ import Network.GRPC.MQTT.Serial qualified as Serial
 
 import Network.GRPC.MQTT.Topic
   ( TopicLevel,
-    TopicName,
+    Topic,
     exactFilter,
-    mkTopicLevel,
+    textToTopicLevel,
     mkTopicName,
     renderTopicName,
   )
@@ -168,7 +168,7 @@ data MQTTGRPCClient = MQTTGRPCClient
   { -- | The MQTT client
     mqttClient :: Client
   , -- | 'TQueue' for passing MQTT messages back to calling thread
-    responseQueues :: IORef (Map TopicName (TOrderedQueue ByteString))
+    responseQueues :: IORef (Map Topic (TOrderedQueue ByteString))
   , -- | Random number generator for generating session IDs
     rng :: Nonce.Generator
   , -- | Logging
@@ -202,7 +202,7 @@ mqttRequest ::
   forall request response streamtype.
   (Message request, Message response, HasDefault request) =>
   MQTTGRPCClient ->
-  TopicName ->
+  Topic ->
   MethodName ->
   ProtoOptions ->
   MQTTRequest streamtype request response ->
@@ -305,13 +305,20 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
                 let mqttSSend :: StreamSend request
                     mqttSSend = publishToRequestStream
 
+                -- The end of stream indicator is sent once: by the stream
+                -- handler, or else when the handler returns. The remote
+                -- client waits for it before it finishes the call.
+                writesDone <- newIORef False
+
                 let mqttWritesDone :: WritesDone
                     mqttWritesDone = do
-                      publishToStreamCompleted
+                      alreadyDone <- atomicModifyIORef' writesDone \done -> (True, done)
+                      unless alreadyDone publishToStreamCompleted
                       return $ Right ()
 
                 -- Run user-provided stream handler
                 liftIO $ streamHandler metadata mqttSRecv mqttSSend mqttWritesDone
+                _ <- liftIO mqttWritesDone
 
                 -- Return final result
                 Response.makeBiDiResponseReader responseQueue decodeOptions
@@ -325,7 +332,7 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
         Left err -> throwError (parseErrorToRCE err)
         Right rx -> pure rx
 
-    publishControl :: TopicName -> AuxControl -> IO ()
+    publishControl :: Topic -> AuxControl -> IO ()
     publishControl ctrlTopic ctrl = do
       logDebug mqttLogger $ "Publishing control message " <> show ctrl <> " to topic: " <> renderTopicName ctrlTopic
       let encoded :: ByteString
@@ -359,8 +366,8 @@ guardConnection dispatcher action =
 --
 -- @since 1.0.0
 withResponseQueue ::
-  IORef (Map TopicName (TOrderedQueue ByteString)) ->
-  TopicName ->
+  IORef (Map Topic (TOrderedQueue ByteString)) ->
+  Topic ->
   (TOrderedQueue ByteString -> IO a) ->
   IO a
 withResponseQueue queues topic k = do
@@ -388,11 +395,15 @@ withControlSignals :: (AuxControl -> IO ()) -> IO a -> IO a
 withControlSignals publishControlMsg =
   withMQTTHeartbeat . sendTerminateOnException
   where
+    -- The heartbeat only ends by failing to publish. That failure ends the
+    -- request: without heartbeats the server cancels the session, and the
+    -- request would otherwise wait for its timeout.
     withMQTTHeartbeat :: IO a -> IO a
     withMQTTHeartbeat action =
-      Async.withAsync
-        (forever (sleep heartbeatPeriodSeconds >> publishControlMsg AuxControlAlive))
-        (const action)
+      either absurd id
+        <$> Async.race
+          (forever (sleep heartbeatPeriodSeconds >> publishControlMsg AuxControlAlive))
+          action
 
     -- A failure to publish the terminate message must not replace the
     -- exception that ended the request.
@@ -405,7 +416,7 @@ withControlSignals publishControlMsg =
 -- @since 1.0.0
 connectMQTTGRPC :: MonadIO io => Logger -> MQTTGRPCConfig -> io MQTTGRPCClient
 connectMQTTGRPC logger cfg = liftIO do
-  queues <- newIORef (Map.empty @TopicName @(TOrderedQueue ByteString))
+  queues <- newIORef (Map.empty @Topic @(TOrderedQueue ByteString))
   uuid <- Nonce.new
   limiter <- makeRateLimiter (mqttPublishRateLimit cfg)
 
@@ -436,7 +447,7 @@ disconnectMQTTGRPC client = liftIO do
 --
 -- This is the only thread that receives from the client, so it must never
 -- block: writing to a 'TOrderedQueue' does not.
-dispatchResponses :: Logger -> Client -> IORef (Map TopicName (TOrderedQueue ByteString)) -> IO CloseReason
+dispatchResponses :: Logger -> Client -> IORef (Map Topic (TOrderedQueue ByteString)) -> IO CloseReason
 dispatchResponses logger client queues = loop
   where
     loop :: IO CloseReason
@@ -451,7 +462,7 @@ dispatchResponses logger client queues = loop
           handleAny onError (dispatch message)
           loop
 
-    dispatch :: MQTT.Message TopicName PublishProperties -> IO ()
+    dispatch :: MQTT.Message Topic PublishProperties -> IO ()
     dispatch message = do
       let topic = MQTT.messageTopic message
       let msg = getPayload (MQTT.messagePayload message)
@@ -550,8 +561,8 @@ makeSessionIdTopic :: Nonce.Generator -> IO TopicLevel
 makeSessionIdTopic gen = do
   uuid <- Nonce.nonce128urlT gen
   -- The text produced by 'nonce128urlT' is base64url, which never contains
-  -- the characters that 'mkTopicLevel' rejects.
-  either (const (throwIO (BadSessionIdTopicError uuid))) pure (mkTopicLevel uuid)
+  -- the characters that 'textToTopicLevel' rejects.
+  either (const (throwIO (BadSessionIdTopicError uuid))) pure (textToTopicLevel uuid)
 
 -- | Constructs a session request topic for a given base topic, session ID, and
 -- the 'MethodName' of the RPC requested.
@@ -567,7 +578,7 @@ makeSessionIdTopic gen = do
 -- *** Exception: Network.GRPC.MQTT.Client.ClientTopicError: method name "/bad/#/topic" forms invalid topic
 --
 -- @since 1.0.0
-makeMethodRequestTopic :: TopicName -> TopicLevel -> MethodName -> IO TopicName
+makeMethodRequestTopic :: Topic -> TopicLevel -> MethodName -> IO Topic
 makeMethodRequestTopic baseTopic sid (MethodName nm) =
   -- Some MQTT implementations (for e.g. RabbitMQ) can't handle dots
   -- in topic names. We replace them with hyphens. This is unambiguous
@@ -579,10 +590,10 @@ makeMethodRequestTopic baseTopic sid (MethodName nm) =
 
       -- The leading '/' character is removed via @drop 1@, since the method
       -- name's levels are appended to the request topic's levels.
-      methodTopic :: Either Topic.TopicNameError TopicName
+      methodTopic :: Either Topic.TopicNameError Topic
       methodTopic = mkTopicName . escapeDots . decodeUtf8 . ByteString.drop 1 $ nm
 
-      requestPrefix :: TopicName
+      requestPrefix :: Topic
       requestPrefix = baseTopic <> [MQTT.topic|grpc/request/+sid|]
    in case methodTopic of
         Left _ -> throwIO (BadRPCMethodTopicError (decodeUtf8 nm))

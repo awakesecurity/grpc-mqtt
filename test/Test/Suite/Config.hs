@@ -62,7 +62,7 @@ import Network.GRPC.HighLevel.Generated qualified as GRPC.Generated
 import Network.GRPC.LowLevel.Call (Endpoint (..))
 import Network.GRPC.Unsafe.ChannelArgs (Arg (..))
 
-import Network.MQTT.Topic (TopicName, mkTopicName)
+import Network.MQTT.Topic (Topic, mkTopicName)
 
 import Network.TLS (defaultParamsClient)
 import Network.TLS qualified as TLS
@@ -84,7 +84,7 @@ data TestConfig = TestConfig
   , testConfigBrokerHost :: Host
   , testConfigServerPort :: Port
   , testConfigServerHost :: Host
-  , testConfigBaseTopic :: TopicName
+  , testConfigBaseTopic :: Topic
   , testConfigClientId :: String
   , testConfigRemoteId :: String
   , testConfigCertificatePath :: Maybe FilePath
@@ -263,7 +263,7 @@ instance IsOption (TestOption "server-host" Host) where
 
   parseValue = Just . TestOption @"server-host" . GRPC.Client.Host . ByteString.Char8.pack
 
-instance IsOption (TestOption "base-topic" TopicName) where
+instance IsOption (TestOption "base-topic" Topic) where
   optionName = "base-topic"
   optionHelp = "The base topic used by the MQTT broker."
 

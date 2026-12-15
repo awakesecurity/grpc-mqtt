@@ -49,7 +49,7 @@ import Network.GRPC.MQTT.RemoteClient.Session
   )
 import Network.GRPC.MQTT.Topic
   ( TopicLevel (TopicLevel),
-    TopicName,
+    Topic,
     makeControlFilter,
     makeControlTopic,
     makeRPCMethodTopic,
@@ -149,7 +149,7 @@ sequenceIndexRoundTrip = property do
 
 --------------------------------------------------------------------------------
 
-genBaseTopic :: Gen TopicName
+genBaseTopic :: Gen Topic
 genBaseTopic = do
   levels <- Gen.list (Range.linear 1 3) genName
   maybe Gen.discard pure (rightToMaybe (mkTopicName (Text.intercalate "/" levels)))

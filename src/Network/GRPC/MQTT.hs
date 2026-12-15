@@ -27,12 +27,12 @@ module Network.GRPC.MQTT
     QoS (..),
 
     -- ** Topics
-    TopicName (..),
+    Topic (..),
     TopicLevel (..),
     TopicFilter (..),
     FilterLevel (..),
     mkTopicName,
-    mkTopicLevel,
+    textToTopicLevel,
     renderTopicName,
     renderTopicFilter,
 
@@ -56,11 +56,11 @@ import Network.MQTT
     SessionPolicy (..),
     TopicFilter (..),
     TopicLevel (..),
-    TopicName (..),
+    Topic (..),
     WillProperties,
     emptyClientId,
     mkClientId,
-    mkTopicLevel,
+    textToTopicLevel,
     mkTopicName,
     renderTopicFilter,
     renderTopicName,

@@ -285,6 +285,7 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
                 liftIO (streamHandler metadata mqttSRecv)
 
                 -- Return final result
+                drainStream reader
                 Response.makeServerResponseReader responseQueue decodeOptions
 
               -- BiDirectional Server Streaming Requests
@@ -321,6 +322,7 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
                 _ <- liftIO mqttWritesDone
 
                 -- Return final result
+                drainStream reader
                 Response.makeBiDiResponseReader responseQueue decodeOptions
   where
     makeMetadataMapReader ::
@@ -331,6 +333,12 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
       case wireDecodeMetadataMap =<< bytes of
         Left err -> throwError (parseErrorToRCE err)
         Right rx -> pure rx
+
+    -- Reads the rest of the response stream. The final response follows the
+    -- stream on the same queue, so a stream handler that returns before the
+    -- end of the stream must not leave chunks ahead of it.
+    drainStream :: ExceptT RemoteError IO (Maybe ByteString) -> ExceptT RemoteError IO ()
+    drainStream reader = reader >>= maybe (pure ()) (const (drainStream reader))
 
     publishControl :: Topic -> AuxControl -> IO ()
     publishControl ctrlTopic ctrl = do

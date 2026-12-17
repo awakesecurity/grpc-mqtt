@@ -23,6 +23,8 @@ import Proto.Service
     testServiceBatchServerStreamCall,
     testServiceBiDiStreamCall,
     testServiceClientStreamCall,
+    testServiceCompressClientStreamCall,
+    testServiceCompressServerStreamCall,
 #if MIN_VERSION_proto3_suite(0,4,3)
     testServicecallLongBytes,
     testServicenormalCall,

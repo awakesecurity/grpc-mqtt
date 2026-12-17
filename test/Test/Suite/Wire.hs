@@ -50,8 +50,8 @@ testWireRemoteRoundtrip ::
   PropertyT IO ()
 testWireRemoteRoundtrip x encode decode = do
   options <- forAll Option.Gen.protoOptions
-  let encodeOptions = Serial.makeClientEncodeOptions options
-  let decodeOptions = Serial.makeClientDecodeOptions options
+  let encodeOptions = Serial.makeRemoteEncodeOptions options
+  let decodeOptions = Serial.makeRemoteDecodeOptions options
   testWireRoundtrip encodeOptions decodeOptions x encode decode
 
 testWireRoundtrip ::

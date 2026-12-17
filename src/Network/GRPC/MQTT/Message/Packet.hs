@@ -1,4 +1,3 @@
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE ViewPatterns #-}
@@ -39,22 +38,12 @@ module Network.GRPC.MQTT.Message.Packet
 
     -- * Query
     isLastPacket,
-
-    -- * PacketSet
-    PacketSet (PacketSet, getPacketSet),
-    emptyPacketSetIO,
-    mergePacketSet,
-    insertPacketSet,
-    lengthPacketSet,
   )
 where
 
 --------------------------------------------------------------------------------
 
 import Control.Concurrent (getNumCapabilities)
-
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
 
 import Control.Concurrent.TOrderedQueue
   ( TOrderedQueue,
@@ -64,9 +53,10 @@ import Control.Concurrent.TOrderedQueue
 import Control.Monad.Except (MonadError, liftEither)
 
 import Data.ByteString qualified as ByteString
-import Data.ByteString.Builder qualified as ByteString (Builder)
-import Data.ByteString.Builder qualified as ByteString.Builder
 import Data.Data (Data)
+import Data.Map.Strict qualified as Map
+
+import Network.GRPC.MQTT.Message.Sequenced (maxSequenceSize)
 
 import Proto3.Wire.Decode (ParseError, Parser, RawMessage)
 import Proto3.Wire.Decode qualified as Decode
@@ -77,11 +67,8 @@ import Relude
 
 import Text.Printf qualified as Text
 
-import Control.Concurrent.STM (check)
-import Data.Bits (Bits)
 import UnliftIO (MonadUnliftIO, throwIO)
-import UnliftIO.Async (race_, replicateConcurrently_)
-import UnliftIO.Concurrent (threadDelay)
+import UnliftIO.Async (replicateConcurrently_)
 
 -- Packet ----------------------------------------------------------------------
 
@@ -106,6 +93,10 @@ data Packet msg = Packet
 -- Packet - Wire Format - Encoding ----------------------------------------------
 
 -- | Encodes 'Packet' message in the wire binary format.
+--
+-- Field 4 of the message is not a field of 'Packet'. It is the sequence number
+-- of a packet that is published as a 'Network.GRPC.MQTT.Message.Sequenced.Sequenced'
+-- message, and is skipped by 'wireParsePacket'.
 --
 -- @since 1.0.0
 wireWrapPacket :: Packet ByteString -> LByteString
@@ -154,27 +145,33 @@ wireParsePacket =
 
 -- Packet - Packet Readers ----------------------------------------------------
 
--- | Construct an action that reads serialized packets out of a 'TChan' to
--- produce the original unpacketized 'ByteString' reconstructed from each packet
--- payload.
+-- | Construct an action that reads serialized packets out of a 'TOrderedQueue'
+-- to produce the original unpacketized 'ByteString' reconstructed from each
+-- packet payload.
+--
+-- Packets may arrive in any order. The number of packets to wait for is taken
+-- from the first packet read, and if a 'position' arrives more than once, its
+-- first copy is kept. The payloads are joined in 'position' order.
 --
 -- @since 1.0.0
 makePacketReader ::
+  forall m.
   (MonadIO m, MonadError ParseError m) =>
   TOrderedQueue ByteString ->
   m ByteString
-makePacketReader queue = do
-  liftEither =<< liftIO (runPacketReader accumulate queue)
+makePacketReader queue = loop Nothing Map.empty
   where
-    accumulate :: PacketReader ByteString
-    accumulate = do
-      fix \loop -> do
-        missing <- isMissingPackets
-        when missing (readNextPacket >> loop)
-
-      packets <- asks packets
-      bytes <- atomically (mergePacketSet packets)
-      pure (toStrict bytes)
+    -- @total@ is the packet count from the first packet read, and @parts@
+    -- holds each payload read so far by its 'position'.
+    loop :: Maybe Word32 -> Map Word32 ByteString -> m ByteString
+    loop total parts
+      | Just n <- total, fromIntegral (Map.size parts) >= n =
+          pure (ByteString.concat (Map.elems parts))
+      | otherwise = do
+          packet <- wireUnwrapPacket =<< liftIO (atomically (readTOrderedQueue queue))
+          loop
+            (total <|> Just (npackets packet))
+            (Map.insertWith (\_new old -> old) (position packet) (payload packet) parts)
 
 -- Packet - Packet Senders -----------------------------------------------------
 
@@ -217,8 +214,15 @@ maxPacketSize :: Word32
 maxPacketSize = 256 * 2 ^ (20 :: Int) - 128 * 2 ^ (10 :: Int)
 
 -- | Construct a packetized message sender given the maximum size for each
--- packet payload (in bytes), the wire serialization options, and a MQTT publish
--- function.
+-- packet payload (in bytes) and a MQTT publish function.
+--
+-- Each packet handed to the publish function is at least 'maxSequenceSize'
+-- bytes under the maximum, which leaves room for its sequence number, see
+-- 'Network.GRPC.MQTT.Message.Sequenced.wireWrapSequenced'.
+--
+-- Rate limiting is the job of the publish function, see
+-- 'Network.GRPC.MQTT.RateLimit'. Every packet goes through it, including the
+-- single packet of a message that fits in one packet.
 --
 -- @since 1.0.0
 makePacketSender ::
@@ -228,65 +232,44 @@ makePacketSender ::
   -- than or equal to 'minPacketSize' and less than 'maxPacketSize'. Otherwise,
   -- a 'PacketSizeError' exception will be thrown.
   Word32 ->
-  -- | Optional rate limit for publishing as bytes per second.
-  Maybe Natural ->
   (ByteString -> m ()) ->
   ByteString ->
   m ()
-makePacketSender packetSizeLimit mRateLimit publish message = do
+makePacketSender packetSizeLimit publish message = do
   unless (isValidPacketSize packetSizeLimit) do
     throwIO (PacketSizeError $ toInteger packetSizeLimit)
 
   if fromIntegral (ByteString.length message) <= maxPayloadSize
-    then do
-      -- Perform a single publish on the current thread in case that the
-      -- @message@ length is less than the maximum payload size.
-      let packet = Packet message 0 1
-      publish (wireWrapPacket' packet)
+    then
+      -- A message that fits in one packet is published on the current thread.
+      publish (wireWrapPacket' (Packet message 0 1))
     else do
       jobIds <- newTVarIO 0
-      bytesAvailable <- newTVarIO 0
 
-      let produceBytes :: m ()
-          produceBytes =
-            case mRateLimit of
-              Nothing -> forever $ threadDelay maxBound
-              Just (naturalToBounded -> rateLimit) -> forever do
-                atomically $ modifyTVar' bytesAvailable (+ rateLimit)
-                threadDelay 1_000_000
-
-      let publishPackets :: m ()
-          publishPackets = do
-            caps <- liftIO getNumCapabilities
-            replicateConcurrently_ caps $ fix \next -> do
-              atomically (takeJobId bytesAvailable jobIds) >>= \case
-                Nothing -> pure ()
-                Just jobid -> do
-                  let packet = makePacket jobid
-                  publish (wireWrapPacket' packet)
-                  next
-
-      race_ produceBytes publishPackets
+      caps <- liftIO getNumCapabilities
+      replicateConcurrently_ caps $ fix \next -> do
+        atomically (takeJobId jobIds) >>= \case
+          Nothing -> pure ()
+          Just jobid -> do
+            publish (wireWrapPacket' (makePacket jobid))
+            next
   where
     maxPayloadSize :: Word32
-    maxPayloadSize = max (packetSizeLimit - minPacketSize) 1
+    maxPayloadSize = max (packetSizeLimit - min packetSizeLimit packetOverhead) 1
+
+    -- The bytes of a packet other than its payload, and its sequence number.
+    packetOverhead :: Word32
+    packetOverhead = minPacketSize + maxSequenceSize
 
     njobs :: Word32
     njobs = quotInf (fromIntegral $ ByteString.length message) maxPayloadSize
 
-    takeJobId :: TVar Word32 -> TVar Word32 -> STM (Maybe Word32)
-    takeJobId bytesAvailable jobs = do
-      when (isJust mRateLimit) $ takeBytes bytesAvailable
+    takeJobId :: TVar Word32 -> STM (Maybe Word32)
+    takeJobId jobs = do
       jobid <- readTVar jobs
       if jobid < njobs
         then writeTVar jobs (1 + jobid) $> Just jobid
         else pure Nothing
-
-    takeBytes :: TVar Word32 -> STM ()
-    takeBytes bytesAvailable = do
-      nBytes <- readTVar bytesAvailable
-      check $ nBytes >= maxPayloadSize
-      modifyTVar' bytesAvailable (subtract maxPayloadSize)
 
     -- Takes the i-th @size@ length chunk of the 'ByteString' @bytes@.
     sliceBytes :: Word32 -> ByteString
@@ -304,8 +287,6 @@ takePayload n = ByteString.take (fromIntegral n)
 dropPayload :: Word32 -> ByteString -> ByteString
 dropPayload n = ByteString.drop (fromIntegral n)
 
-naturalToBounded :: (Bounded a, Integral a, Bits a) => Natural -> a
-naturalToBounded = fromMaybe maxBound . toIntegralSized
 
 -- PacketInfo - Query ----------------------------------------------------------
 
@@ -315,100 +296,3 @@ naturalToBounded = fromMaybe maxBound . toIntegralSized
 -- @since 1.0.0
 isLastPacket :: Packet a -> Bool
 isLastPacket (Packet _ i n) = i == n - 1
-
--- PacketSet -------------------------------------------------------------------
-
--- | 'PacketSet' is a set of packets carrying a message payload type @a@.
---
--- @since 1.0.0
-newtype PacketSet a = PacketSet
-  {getPacketSet :: TMap Word32 a}
-
--- | Constructs an empty 'PacketSet' in 'IO'.
---
--- @since 1.0.0
-emptyPacketSetIO :: IO (PacketSet a)
-emptyPacketSetIO = fmap PacketSet TMap.emptyIO
-
--- | Merge the payloads of each packet in a 'PacketSet' back into the original
--- unpacketized 'ByteString'.
---
--- @since 1.0.0
-mergePacketSet :: PacketSet ByteString -> STM LByteString
-mergePacketSet (PacketSet pxs) = do
-  parts <- TMap.elems pxs
-  let builder :: ByteString.Builder
-      builder = foldMap' ByteString.Builder.byteString parts
-   in pure (ByteString.Builder.toLazyByteString builder)
-
--- | Inserts a 'Packet' into a 'PacketSet'. If the packet's 'metadata' has the
--- same 'position' as a previously inserted packet, then no change to the
--- 'PacketSet' is made.
---
--- @since 1.0.0
-insertPacketSet :: Packet a -> PacketSet a -> STM ()
-insertPacketSet px (PacketSet pxs) = do
-  let key = position px
-  let val = payload px
-  exists <- TMap.member key pxs
-  unless exists (TMap.insert key val pxs)
-
--- | Obtain the number of packets in a 'PacketSet'.
---
--- @since 1.0.0
-lengthPacketSet :: PacketSet a -> STM Int
-lengthPacketSet (PacketSet pxs) = TMap.length pxs
-
--- ------------------------------------------------------------------------------
-
--- | TODO
---
--- @since 1.0.0
-newtype PacketReader a = PacketReader
-  {unPacketReader :: ReaderT PacketReaderEnv (ExceptT ParseError IO) a}
-  deriving newtype (Functor, Applicative, Monad)
-  deriving newtype (MonadIO)
-  deriving newtype (MonadError ParseError, MonadReader PacketReaderEnv)
-
--- | TODO
---
--- @since 1.0.0
-data PacketReaderEnv = PacketReaderEnv
-  { queue :: {-# UNPACK #-} !(TOrderedQueue ByteString)
-  , packets :: {-# UNPACK #-} !(PacketSet ByteString)
-  , npacket :: {-# UNPACK #-} !(TMVar Word32)
-  }
-
-runPacketReader ::
-  PacketReader a ->
-  TOrderedQueue ByteString ->
-  IO (Either ParseError a)
-runPacketReader m queue = do
-  pxs <- liftIO emptyPacketSetIO
-  var <- liftIO newEmptyTMVarIO
-  unPacketReader m
-    & flip runReaderT (PacketReaderEnv queue pxs var)
-    & runExceptT
-
-readNextPacket :: PacketReader ()
-readNextPacket = do
-  query <- asks (readTOrderedQueue . queue)
-  bytes <- liftIO (atomically query)
-  packet <- wireUnwrapPacket bytes
-  pxs <- asks packets
-  var <- asks npacket
-  liftIO $ atomically do
-    _ <- tryPutTMVar var (npackets packet)
-    insertPacketSet packet pxs
-
-isMissingPackets :: PacketReader Bool
-isMissingPackets = do
-  var <- asks npacket
-  pxs <- asks packets
-  liftIO $ atomically do
-    count <- tryReadTMVar var
-    case count of
-      Nothing -> pure True
-      Just ct -> do
-        len <- lengthPacketSet pxs
-        pure (fromIntegral len < ct)

@@ -22,6 +22,7 @@ import Test.Tasty.Options (OptionDescription (Option))
 import Test.Tasty.Runners (NumThreads)
 
 import Network.GRPC.HighLevel.Client (Host, Port)
+import Network.MQTT (ProtocolVersion)
 import Network.MQTT.Topic (Topic)
 
 #if MIN_VERSION_relude(1,1,0)
@@ -72,6 +73,8 @@ testOptions =
   , Option (Proxy @(TestOption "base-topic" Topic))
   , Option (Proxy @(TestOption "client-id" String))
   , Option (Proxy @(TestOption "remote-id" String))
+  , Option (Proxy @(TestOption "client-mqtt-version" ProtocolVersion))
+  , Option (Proxy @(TestOption "remote-mqtt-version" ProtocolVersion))
   , Option (Proxy @(TestOption "certificate-path" (Maybe FilePath)))
   , Option (Proxy @(TestOption "private-key-path" (Maybe FilePath)))
   , Option (Proxy @(TestOption "certificate-store-path" (Maybe FilePath)))

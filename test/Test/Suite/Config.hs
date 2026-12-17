@@ -62,7 +62,8 @@ import Network.GRPC.HighLevel.Generated qualified as GRPC.Generated
 import Network.GRPC.LowLevel.Call (Endpoint (..))
 import Network.GRPC.Unsafe.ChannelArgs (Arg (..))
 
-import Network.MQTT.Topic (Topic)
+import Network.MQTT (ProtocolVersion (MQTT311, MQTT50))
+import Network.MQTT.Topic (Topic, mkTopicName)
 
 import Network.TLS (defaultParamsClient)
 import Network.TLS qualified as TLS
@@ -87,6 +88,8 @@ data TestConfig = TestConfig
   , testConfigBaseTopic :: Topic
   , testConfigClientId :: String
   , testConfigRemoteId :: String
+  , testConfigClientVersion :: ProtocolVersion
+  , testConfigRemoteVersion :: ProtocolVersion
   , testConfigCertificatePath :: Maybe FilePath
   , testConfigPrivateKeyPath :: Maybe FilePath
   , testConfigCertStorePath :: Maybe FilePath
@@ -102,6 +105,8 @@ withTestConfig = runCont do
   baseTopic <- cont (askTestOption @"base-topic")
   clientId <- cont (askTestOption @"client-id")
   remoteId <- cont (askTestOption @"remote-id")
+  clientVersion <- cont (askTestOption @"client-mqtt-version")
+  remoteVersion <- cont (askTestOption @"remote-mqtt-version")
   certificatePath <- cont (askTestOption @"certificate-path")
   privateKeyPath <- cont (askTestOption @"private-key-path")
   certStorePath <- cont (askTestOption @"certificate-store-path")
@@ -114,6 +119,8 @@ withTestConfig = runCont do
       , testConfigBaseTopic = baseTopic
       , testConfigClientId = clientId
       , testConfigRemoteId = remoteId
+      , testConfigClientVersion = clientVersion
+      , testConfigRemoteVersion = remoteVersion
       , testConfigCertificatePath = certificatePath
       , testConfigPrivateKeyPath = privateKeyPath
       , testConfigCertStorePath = certStorePath
@@ -153,7 +160,7 @@ askConfigMQTT = do
   mprivKeyFilepath <- asks testConfigPrivateKeyPath
   mcertStoreFilepath <- asks testConfigCertStorePath
 
-  (tlsSettings, useTLS) <- case (mcertFilepath, mprivKeyFilepath, mcertStoreFilepath) of
+  tlsSettings <- case (mcertFilepath, mprivKeyFilepath, mcertStoreFilepath) of
     (Just certFilepath, Just privKeyFilepath, Just certStoreFilepath) -> do
       cred <-
         liftIO $
@@ -177,33 +184,36 @@ askConfigMQTT = do
                       }
                 , TLS.clientHooks = def{TLS.onCertificateRequest = \_ -> return (Just cred)}
                 }
-      pure (settings, True)
-    _ -> pure (def, False)
+      pure (Just settings)
+    _ -> pure Nothing
 
   pure
     GRPC.MQTT.defaultMGConfig
-      { GRPC.MQTT._hostname = ByteString.Char8.unpack host
-      , GRPC.MQTT._port = port
-      , GRPC.MQTT._tlsSettings = tlsSettings
-      , GRPC.MQTT.useTLS = useTLS
+      { GRPC.MQTT.brokerHost = ByteString.Char8.unpack host
+      , GRPC.MQTT.brokerPort = fromIntegral port
+      , GRPC.MQTT.brokerTLS = tlsSettings
       }
 
 askClientConfigMQTT :: (MonadReader TestConfig m, MonadIO m) => m MQTTGRPCConfig
 askClientConfigMQTT = do
   clientid <- asks testConfigClientId
+  version <- asks testConfigClientVersion
   config <- askConfigMQTT
   pure
     config
-      { GRPC.MQTT._connID = clientid
+      { GRPC.MQTT.clientId = fromString clientid
+      , GRPC.MQTT.protocolVersion = version
       }
 
 askRemoteConfigMQTT :: (MonadReader TestConfig m, MonadIO m) => m MQTTGRPCConfig
 askRemoteConfigMQTT = do
   remoteid <- asks testConfigRemoteId
+  version <- asks testConfigRemoteVersion
   config <- askConfigMQTT
   pure
     config
-      { GRPC.MQTT._connID = remoteid
+      { GRPC.MQTT.clientId = fromString remoteid
+      , GRPC.MQTT.protocolVersion = version
       }
 
 --------------------------------------------------------------------------------
@@ -270,7 +280,7 @@ instance IsOption (TestOption "base-topic" Topic) where
 
   defaultValue = TestOption @"base-topic" "testMachine/testclient"
 
-  parseValue = Just . TestOption @"base-topic" . fromString
+  parseValue = fmap (TestOption @"base-topic") . rightToMaybe . mkTopicName . toText
 
 instance IsOption (TestOption "client-id" String) where
   optionName = "client-id"
@@ -287,6 +297,29 @@ instance IsOption (TestOption "remote-id" String) where
   defaultValue = TestOption @"remote-id" "Test.Adaptor"
 
   parseValue = Just . TestOption @"remote-id" . fromString
+
+parseProtocolVersion :: String -> Maybe ProtocolVersion
+parseProtocolVersion = \case
+  "5" -> Just MQTT50
+  "5.0" -> Just MQTT50
+  "3.1.1" -> Just MQTT311
+  _ -> Nothing
+
+instance IsOption (TestOption "client-mqtt-version" ProtocolVersion) where
+  optionName = "client-mqtt-version"
+  optionHelp = "The MQTT protocol version used by the MQTT client: 5 or 3.1.1."
+
+  defaultValue = TestOption @"client-mqtt-version" MQTT50
+
+  parseValue = fmap (TestOption @"client-mqtt-version") . parseProtocolVersion
+
+instance IsOption (TestOption "remote-mqtt-version" ProtocolVersion) where
+  optionName = "remote-mqtt-version"
+  optionHelp = "The MQTT protocol version used by the remote client: 5 or 3.1.1."
+
+  defaultValue = TestOption @"remote-mqtt-version" MQTT50
+
+  parseValue = fmap (TestOption @"remote-mqtt-version") . parseProtocolVersion
 
 instance IsOption (TestOption "certificate-path" (Maybe FilePath)) where
   optionName = "certificate-path"

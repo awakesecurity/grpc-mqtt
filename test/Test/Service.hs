@@ -17,8 +17,13 @@ import Test.Tasty.HUnit (assertFailure, (@?=))
 
 import Control.Concurrent.Async (Async)
 import Control.Concurrent.Async qualified as Async
-import Control.Exception (throwIO, try)
+import Control.Concurrent.TOrderedQueue (SequenceId (SequenceId), Sequenced (Sequenced, idx))
 
+import Network.GRPC.MQTT.Message.Packet (Packet (Packet), wireWrapPacket')
+import Network.GRPC.MQTT.Message.Sequenced (wireWrapSequenced)
+import Control.Exception (bracket, throwIO, try)
+
+import Data.Default (def)
 import Data.Sequence qualified as Seq
 import GHC.IO.Exception (userError)
 
@@ -38,8 +43,6 @@ import Network.GRPC.HighLevel.Generated
   )
 import Network.GRPC.Unsafe qualified as GRPC.Unsafe
 
-import Network.MQTT.Client (QoS (QoS1), publishq)
-
 import Relude hiding (reader)
 
 import Turtle (NominalDiffTime, sleep)
@@ -54,10 +57,36 @@ import Test.Suite.Fixture qualified as Suite
 
 import Network.GRPC.MQTT.Client (MQTTGRPCClient, withMQTTGRPCClient)
 import Network.GRPC.MQTT.Client qualified as GRPC.MQTT.Client
-import Network.GRPC.MQTT.Core (MQTTGRPCConfig (..))
+import Network.GRPC.MQTT (emptyClientId)
+import Network.GRPC.MQTT.Core
+  ( MQTTGRPCConfig (..),
+    connectMQTT,
+    mkSequencedPublish,
+    publishOrThrow,
+    readSequenced,
+    withSubscription,
+  )
 import Network.GRPC.MQTT.Logging (Logger (Logger), RemoteClientLogger (logger), defaultRemoteClientLogger)
 import Network.GRPC.MQTT.Logging qualified as GRPC.MQTT.Logging
 import Network.GRPC.MQTT.RemoteClient (runRemoteClient)
+import Network.GRPC.MQTT.Topic (TopicLevel (TopicLevel), exactFilter, makeControlFilter)
+import Network.MQTT
+  ( Message (..),
+    Payload (..),
+    ProtocolVersion (MQTT311, MQTT50),
+    QoS (AtLeastOnce),
+    WillDelayInterval (WillDelayInterval),
+    WillProperties,
+    disconnect,
+    receive,
+    (</>),
+  )
+import Network.MQTT.Packet.Connect qualified as Connect
+import Network.MQTT.Packet.Publish
+  ( PublishProperties (propCorrelationData, propResponseTopic, propUserProperties),
+    defaultPublishProperties,
+  )
+import System.Timeout qualified as System
 import Network.GRPC.MQTT.Types
   ( MQTTRequest (MQTTBiDiRequest, MQTTReaderRequest),
     MQTTResult (GRPCResult, MQTTError),
@@ -78,6 +107,8 @@ import Proto.Service
         testServiceBatchServerStreamCall,
         testServiceBiDiStreamCall,
         testServiceClientStreamCall,
+        testServiceCompressClientStreamCall,
+        testServiceCompressServerStreamCall,
         testServiceServerStreamCall,
         testServicenormalCall
       ),
@@ -89,18 +120,53 @@ import Data.UUID.V4 qualified as UUID
 
 import Data.Map.Strict qualified as Map
 
+
 --------------------------------------------------------------------------------
 
+-- | The service tests run with the client and the remote client on MQTT 5.0,
+-- and again with both on MQTT 3.1.1. An MQTT 5.0 remote client also serves
+-- MQTT 3.1.1 clients, which the normal calls are run for.
+--
+-- No group's name may end another's, see 'scopeOf'.
 tests :: TestTree
 tests =
   testGroup
     "Service"
-    [ after Test.AllSucceed "MQTT" testTreeNormal
-    , after Test.AllSucceed "Normal" testTreeClientStream
-    , after Test.AllSucceed "ClientStream" testTreeServerStream
-    , after Test.AllSucceed "ServerStream" testTreeBiDiStream
-    , after Test.AllSucceed "BiDiStream" testTreeErrors
+    [ withVersions "v5" MQTT50 MQTT50 serviceTrees
+    , -- Every group uses the same client IDs, so one runs after another.
+      after Test.AllFinish "/Service.v5./" $
+        withVersions "v3.1.1" MQTT311 MQTT311 serviceTrees
+    , after Test.AllFinish "/Service.v3.1.1./" $
+        withVersions "mixed-v3.1.1-client-v5-remote" MQTT311 MQTT50 \scope ->
+          [after Test.AllSucceed "MQTT" (testTreeNormal scope)]
     ]
+  where
+    serviceTrees :: Scope -> [TestTree]
+    serviceTrees scope =
+      [ after Test.AllSucceed "MQTT" (testTreeNormal scope)
+      , after Test.AllSucceed (scope "Normal") (testTreeClientStream scope)
+      , after Test.AllSucceed (scope "ClientStream") (testTreeServerStream scope)
+      , after Test.AllSucceed (scope "ServerStream") (testTreeBiDiStream scope)
+      , after Test.AllSucceed (scope "BiDiStream") (testTreeErrors scope)
+      , after Test.AllFinish (scope "Errors") (testTreeCompression scope)
+      , after Test.AllFinish (scope "Compressed") testTreeHeartbeat
+      , after Test.AllFinish (scope "Heartbeat") testTreeProperties
+      ]
+
+    withVersions :: String -> ProtocolVersion -> ProtocolVersion -> (Scope -> [TestTree]) -> TestTree
+    withVersions name clientVersion remoteVersion trees =
+      Test.localOption (Suite.TestOption @"client-mqtt-version" clientVersion) $
+        Test.localOption (Suite.TestOption @"remote-mqtt-version" remoteVersion) $
+          testGroup name (trees (scopeOf name))
+
+-- | Narrows an 'after' pattern to the tests of one version group, so that a
+-- test only waits for tests that run with the same protocol versions.
+type Scope = String -> String
+
+-- | The 'Scope' of the version group with the given name: a pattern for the
+-- tests in the group whose path contains the given text.
+scopeOf :: String -> Scope
+scopeOf name text = "/Service." <> name <> "./ && /" <> text <> "/"
 
 withTestService :: (Async () -> IO a) -> Fixture a
 withTestService k = do
@@ -135,14 +201,14 @@ withServiceFixture k = do
 
 --------------------------------------------------------------------------------
 
-testTreeNormal :: TestTree
-testTreeNormal =
+testTreeNormal :: Scope -> TestTree
+testTreeNormal scope =
   testGroup
     "Normal"
     [ Suite.testFixture "LongBytes" testCallLongBytes
     , after
         Test.AllSucceed
-        "LongBytes"
+        (scope "LongBytes")
         (Suite.testFixture "Call" testNormalCall)
     ]
 
@@ -157,6 +223,8 @@ testCallLongBytes = do
     withGRPCClient configGRPC \grpcClient -> do
       methods <- testServiceRemoteClientMethodMap grpcClient
       result <- Async.withAsync (runRemoteClient rcLogger remoteConfig baseTopic methods) \_ -> do
+        -- A request published before the remote client has subscribed is lost.
+        sleep remoteClientWaitSecs
         withMQTTGRPCClient logger clientConfig \client -> do
           -- For uniquely identifying requests to the server.
           uuid <- UUID.nextRandom
@@ -193,14 +261,14 @@ testNormalCall = do
 
 --------------------------------------------------------------------------------
 
-testTreeClientStream :: TestTree
-testTreeClientStream =
+testTreeClientStream :: Scope -> TestTree
+testTreeClientStream scope =
   testGroup
     "ClientStream"
     [ Suite.testFixture "Test.Service.ClientStream.Unbatched" testClientStreamCall
     , after
         Test.AllSucceed
-        "Test.Service.ClientStream.Unbatched"
+        (scope "Test.Service.ClientStream.Unbatched")
         (Suite.testFixture "Batched" testBatchClientStreamCall)
     ]
 
@@ -223,18 +291,18 @@ testBatchClientStreamCall = do
 
 --------------------------------------------------------------------------------
 
-testTreeServerStream :: TestTree
-testTreeServerStream =
+testTreeServerStream :: Scope -> TestTree
+testTreeServerStream scope =
   testGroup
     "ServerStream"
     [ Suite.testFixture "Test.Service.ServerStream.Unbatched" testServerStreamCall
     , after
         Test.AllSucceed
-        "Test.Service.ServerStream.Unbatched"
+        (scope "Test.Service.ServerStream.Unbatched")
         (Suite.testFixture "Test.Service.ServerBigStream.Unbatched" testServerBigStreamCall)
     , after
         Test.AllSucceed
-        "Test.Service.ServerBigStream.Unbatched"
+        (scope "Test.Service.ServerBigStream.Unbatched")
         (Suite.testFixture "Test.Service.ServerStream.Batched" testBatchServerStreamCall)
     ]
 
@@ -277,15 +345,19 @@ testBatchServerStreamCall = do
 
 --------------------------------------------------------------------------------
 
-testTreeBiDiStream :: TestTree
-testTreeBiDiStream =
+testTreeBiDiStream :: Scope -> TestTree
+testTreeBiDiStream scope =
   testGroup
     "BiDiStream"
     [ Suite.testFixture "Test.Service.BiDiStream.Unbatched" testBiDiStreamCall
     , after
         Test.AllSucceed
-        "Test.Service.BiDiStream.Unbatched"
+        (scope "Test.Service.BiDiStream.Unbatched")
         (Suite.testFixture "Batched" testBatchBiDiStreamCall)
+    , after
+        Test.AllSucceed
+        (scope "BiDiStream.Batched")
+        (Suite.testFixture "Test.Service.BiDiStream.NoWritesDone" testBiDiNoWritesDone)
     ]
 
 testBiDiStreamCall :: Fixture ()
@@ -302,10 +374,192 @@ testBatchBiDiStreamCall = do
 
   checkBiDiStreamResponse rsp
 
+-- | A stream handler that returns without calling 'WritesDone' must still end
+-- the client's stream. Otherwise the remote client waits for the end of the
+-- stream, the client waits for the response, and the call times out.
+testBiDiNoWritesDone :: Fixture ()
+testBiDiNoWritesDone = do
+  let rqt = MQTTBiDiRequest 10 mempty \_ recv send _done -> do
+        sent <- send (Message.BiDiRequestReply "Alice")
+        whenLeft_ sent \err -> error (show err)
+        echoed <- recv
+        case echoed of
+          Right (Just _) -> pure ()
+          other -> error (show other)
+  rsp <- makeMethodCall testServiceBiDiStreamCall rqt
+
+  checkBiDiStreamResponse rsp
+
 --------------------------------------------------------------------------------
 
-testTreeErrors :: TestTree
-testTreeErrors =
+-- | Client and remote compression levels are set independently. These calls
+-- set only one side, so the compressed direction must be decoded with the
+-- options of the sender (regression: client-streaming decode options).
+testTreeCompression :: Scope -> TestTree
+testTreeCompression scope =
+  testGroup
+    "Compressed"
+    [ Suite.testFixture "Test.Service.Compressed.ClientOnly" testCompressClientStreamCall
+    , after
+        Test.AllFinish
+        (scope "Test.Service.Compressed.ClientOnly")
+        (Suite.testFixture "Test.Service.Compressed.ServerOnly" testCompressServerStreamCall)
+    ]
+
+testCompressClientStreamCall :: Fixture ()
+testCompressClientStreamCall = do
+  -- Each reply is 4kB of repeated text, which zstandard really compresses. Tiny
+  -- payloads are stored as raw blocks and would pass even if decoded wrongly.
+  let replies = replicate 5 (Message.BiDiRequestReply (toLText (replicate 4096 'a')))
+  let rqt = GRPC.MQTT.MQTTWriterRequest 5 mempty (replyStreamHandler replies)
+  rsp <- makeMethodCall testServiceCompressClientStreamCall rqt
+
+  checkClientStreamResponse [Message.OneInt (5 * 4096)] rsp
+
+replyStreamHandler :: [BiDiRequestReply] -> GRPC.Client.StreamSend BiDiRequestReply -> IO ()
+replyStreamHandler replies send =
+  forM_ replies \reply -> do
+    send reply
+
+testCompressServerStreamCall :: Fixture ()
+testCompressServerStreamCall = do
+  buffer <- liftIO $ newIORef Seq.empty
+
+  -- A 4kB name makes each reply large and compressible.
+  let name = toLText (replicate 4096 'a')
+  let msg = Message.StreamRequest name 5
+  let rqt = MQTTReaderRequest msg 30 mempty (serverStreamHandler buffer)
+  rsp <- makeMethodCall testServiceCompressServerStreamCall rqt
+
+  let expected :: Seq StreamReply
+      expected = fmap (\(n :: Int) -> Message.StreamReply (name <> show n)) (Seq.fromList [1 .. 5])
+   in checkServerStreamResponse rsp expected buffer
+
+--------------------------------------------------------------------------------
+
+-- | A request whose upload takes longer than one heartbeat period must send
+-- heartbeats while it uploads. Otherwise the remote client cancels the session
+-- after its watchdog period, before the upload finishes.
+testTreeHeartbeat :: TestTree
+testTreeHeartbeat =
+  testGroup
+    "Heartbeat"
+    [ Suite.testFixture "Test.Service.Heartbeat.SlowUpload" testSlowUploadHeartbeat
+    ]
+
+testSlowUploadHeartbeat :: Fixture ()
+testSlowUploadHeartbeat = do
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+
+  -- A 260kB metadata value is more than one packet and, at 20kB/s, takes
+  -- about 13 seconds to upload. The heartbeat period is 10 seconds.
+  let slowConfig = clientConfig{mqttPublishRateLimit = Just 20_000}
+  let subscriberConfig = clientConfig{clientId = emptyClientId}
+  let bigMetadata = GRPC.Client.MetadataMap (Map.fromList [("big-key", [ByteString.replicate 260_000 0x41])])
+  let rqt = GRPC.MQTT.MQTTNormalRequest (Message.TwoInts 1 2) 60 bigMetadata
+
+  firstHeartbeat <- liftIO newEmptyMVar
+
+  seen <- liftIO $ bracket (connectMQTT subscriberConfig) disconnect \subscriber ->
+    withSubscription subscriber (makeControlFilter baseTopic :| []) do
+      Async.withAsync (forever (receive subscriber >> void (tryPutMVar firstHeartbeat ()))) \_ ->
+        withMQTTGRPCClient logger slowConfig \client ->
+          Async.withAsync (void (testServicenormalCall (testServiceMqttClient client baseTopic) rqt)) \_ ->
+            System.timeout 12_000_000 (takeMVar firstHeartbeat)
+
+  liftIO $ seen @?= Just ()
+  where
+    logger :: Logger
+    logger = Logger print GRPC.MQTT.Logging.Silent
+
+--------------------------------------------------------------------------------
+
+-- | MQTT 3.1.1 has no properties, and a publish with any fails on an MQTT
+-- 3.1.1 connection. So a publisher must drop the properties it is given when
+-- its connection uses MQTT 3.1.1, and the sequence number that it adds must
+-- reach the subscriber without them.
+testTreeProperties :: TestTree
+testTreeProperties =
+  testGroup
+    "Properties"
+    [ Suite.testFixture "Test.Service.Properties.SequencedPublish" testSequencedPublishProperties
+    , Suite.testFixture "Test.Service.Properties.Will" testWillProperties
+    ]
+
+-- | A Will Message with properties can be given whatever the version of MQTT.
+-- With MQTT 3.1.1 the connection is refused unless the properties are dropped.
+testWillProperties :: Fixture ()
+testWillProperties = do
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+
+  let willProperties :: WillProperties
+      willProperties = def{Connect.propWillDelayInterval = WillDelayInterval 30}
+  let willMessage =
+        Message
+          { messageTopic = baseTopic </> TopicLevel "will"
+          , messagePayload = Payload "gone"
+          , messageQoS = AtLeastOnce
+          , messageRetain = False
+          , messageProperties = willProperties
+          }
+
+  -- Throws 'ConnectFailed' if the broker, or the client itself, refuses the
+  -- connection. The will is not published, since the client disconnects.
+  liftIO (bracket (connectMQTT clientConfig{clientId = emptyClientId, will = Just willMessage}) disconnect \_ -> pass)
+
+testSequencedPublishProperties :: Fixture ()
+testSequencedPublishProperties = do
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+  nonce <- liftIO UUID.nextRandom
+
+  let publisherConfig = clientConfig{clientId = emptyClientId}
+  -- The subscriber uses MQTT 5.0 whatever the publisher uses, so that it is
+  -- given the properties of the messages that have any.
+  let subscriberConfig = publisherConfig{protocolVersion = MQTT50}
+
+  -- The remote client of another test is not subscribed to this topic.
+  let topic = baseTopic </> TopicLevel "properties" </> TopicLevel (UUID.toText nonce)
+  let properties =
+        defaultPublishProperties
+          { propResponseTopic = Just topic
+          , propCorrelationData = Just "correlation"
+          , propUserProperties = [("key", "value")]
+          }
+  let packets = [wireWrapPacket' (Packet chunk 0 1) | chunk <- ["zero", "one", "two"]]
+  -- The sequence number is in the payload, whatever the version of MQTT.
+  let payloads = zipWith (\index -> wireWrapSequenced . Sequenced (SequenceId index)) [0 ..] packets
+
+  received <- liftIO $
+    bracket (connectMQTT subscriberConfig) disconnect \subscriber ->
+      withSubscription subscriber (exactFilter topic :| []) do
+        bracket (connectMQTT publisherConfig) disconnect \publisher -> do
+          -- With MQTT 3.1.1 this throws 'PublishFailed' unless the publisher
+          -- drops the properties.
+          publish <- mkSequencedPublish publisher Nothing topic properties
+          traverse_ publish packets
+        System.timeout 5_000_000 (replicateM (length payloads) (receive subscriber))
+
+  let sequenced :: Natural -> PublishProperties
+      sequenced index = properties{propUserProperties = ("i", show index) : propUserProperties properties}
+
+  liftIO do
+    fmap (map (getPayload . messagePayload)) received @?= Just payloads
+    case protocolVersion clientConfig of
+      MQTT311 -> do
+        fmap (map messageProperties) received @?= Just (map (const defaultPublishProperties) payloads)
+      MQTT50 ->
+        fmap (map messageProperties) received @?= Just (map sequenced [0, 1, 2])
+    fmap (map sequenceIdOf) received @?= Just (map SequenceId [0, 1, 2])
+  where
+    sequenceIdOf message = idx (readSequenced (messageProperties message) (getPayload (messagePayload message)))
+
+--------------------------------------------------------------------------------
+
+testTreeErrors :: Scope -> TestTree
+testTreeErrors scope =
   let timeout :: TestTree
       timeout = Suite.testFixture "Test.Service.Errors.Timeout" testClientTimeout
 
@@ -317,12 +571,16 @@ testTreeErrors =
 
       cleanup :: TestTree
       cleanup = Suite.testFixture "Test.Service.Errors.QueueCleanup" testResponseQueueCleanup
+
+      failure :: TestTree
+      failure = Suite.testFixture "Test.Service.Errors.HandlerFailure" testHandlerFailure
    in testGroup
         "Test.Service.Errors"
         [ timeout
-        , after Test.AllSucceed "Errors.Timeout" missing
-        , after Test.AllSucceed "Errors.Missing" malform
-        , after Test.AllSucceed "Errors.Malform" cleanup
+        , after Test.AllSucceed (scope "Errors.Timeout") missing
+        , after Test.AllSucceed (scope "Errors.Missing") malform
+        , after Test.AllSucceed (scope "Errors.Malform") cleanup
+        , after Test.AllFinish (scope "Errors.QueueCleanup") failure
         ]
 
 testClientTimeout :: Fixture ()
@@ -387,6 +645,39 @@ testMissingClientMethod = do
     expectation :: GRPC.Client.ClientError
     expectation = GRPC.Client.ClientIOError (GRPC.GRPCIOCallError GRPC.Unsafe.CallError)
 
+-- | An exception thrown by a remote client's handler is sent to the client as
+-- an error. The client must not wait for a response until its timeout.
+testHandlerFailure :: Fixture ()
+testHandlerFailure = do
+  configGRPC <- Suite.askConfigClientGRPC
+  remoteConfig <- Suite.askRemoteConfigMQTT
+  clientConfig <- Suite.askClientConfigMQTT
+  baseTopic <- asks Suite.testConfigBaseTopic
+
+  let boom :: GRPC.MQTT.ClientHandler
+      boom = GRPC.MQTT.ClientUnaryHandler \_ _ _ -> throwIO (userError "boom")
+
+  rsp <- withTestService \_ -> do
+    withGRPCClient configGRPC \clientGRPC -> do
+      methods <- testServiceRemoteClientMethodMap clientGRPC
+      let remoteClient = runRemoteClient rcLogger remoteConfig baseTopic (boom <$ methods)
+      Async.withAsync remoteClient \_ -> do
+        sleep remoteClientWaitSecs
+        withMQTTGRPCClient logger clientConfig \clientMQTT -> do
+          let rqt = GRPC.MQTT.MQTTNormalRequest (Message.TwoInts 5 10) 10 mempty
+          testServicenormalCall (testServiceMqttClient clientMQTT baseTopic) rqt
+
+  liftIO case rsp of
+    MQTTError err -> err @?= "user error (boom)"
+    GRPCResult (ClientNormalResponse result _ _ _ _) -> assertFailure (show result)
+    GRPCResult (ClientErrorResponse err) -> assertFailure (show err)
+  where
+    logger :: Logger
+    logger = Logger print GRPC.MQTT.Logging.Silent
+
+    rcLogger :: RemoteClientLogger
+    rcLogger = defaultRemoteClientLogger{logger = logger}
+
 testMalformedMessage :: Fixture ()
 testMalformedMessage = do
   configGRPC <- Suite.askConfigClientGRPC
@@ -404,7 +695,7 @@ testMalformedMessage = do
       Async.withAsync remoteClient \_ -> do
         withMQTTGRPCClient logger clientConfig \clientMQTT -> do
           -- Send a malformed message to an unknown topic
-          publishq (GRPC.MQTT.Client.mqttClient clientMQTT) (baseTopic <> "bad") "blah" False QoS1 []
+          publishOrThrow (GRPC.MQTT.Client.mqttClient clientMQTT) (baseTopic </> TopicLevel "bad") "blah" defaultPublishProperties
           sleep 1
 
           -- Make a well-formed request to ensure the previous request did not

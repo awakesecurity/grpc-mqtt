@@ -111,7 +111,7 @@ mockHandleStream encodeOptions decodeOptions = do
 
   indexedSend <- mkSequencedSend queue
 
-  (sender, done) <- makeStreamBatchSender @_ @IO limit Nothing encodeOptions indexedSend
+  (sender, done) <- makeStreamBatchSender @_ @IO limit encodeOptions indexedSend
 
   reader <- makeStreamReader queue decodeOptions
 

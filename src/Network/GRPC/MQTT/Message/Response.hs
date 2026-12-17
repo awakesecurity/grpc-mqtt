@@ -247,27 +247,25 @@ makeResponseSender ::
   MonadUnliftIO m =>
   Publisher ->
   Word32 ->
-  Maybe Natural ->
   WireEncodeOptions ->
   RemoteResult s ->
   m ()
-makeResponseSender publish packetSizeLimit rateLimit options response =
+makeResponseSender publish packetSizeLimit options response =
   let message :: ByteString
       message = wireEncodeResponse options response
-   in Packet.makePacketSender packetSizeLimit rateLimit (liftIO . publish) message
+   in Packet.makePacketSender packetSizeLimit (liftIO . publish) message
 
 makeErrorResponseSender ::
   MonadUnliftIO m =>
   Publisher ->
   Word32 ->
-  Maybe Natural ->
   WireEncodeOptions ->
   RemoteError ->
   m ()
-makeErrorResponseSender publish packetSizeLimit rateLimit options err = do
+makeErrorResponseSender publish packetSizeLimit options err = do
   let message :: ByteString
       message = wireEncodeErrorResponse options err
-   in Packet.makePacketSender packetSizeLimit rateLimit (liftIO . publish) message
+   in Packet.makePacketSender packetSizeLimit (liftIO . publish) message
 
 makeNormalResponseReader ::
   (MonadIO m, MonadError RemoteError m, Message a) =>

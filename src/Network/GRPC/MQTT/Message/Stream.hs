@@ -176,11 +176,10 @@ makeStreamBatchSender ::
   forall io m.
   (MonadIO io, MonadUnliftIO m) =>
   Word32 ->
-  Maybe Natural ->
   WireEncodeOptions ->
   (ByteString -> m ()) ->
   io (ByteString -> m (), m ())
-makeStreamBatchSender packetSizeLimit rateLimit options publish
+makeStreamBatchSender packetSizeLimit options publish
   | Serial.encodeBatched options == Batched.Batched = do
     chunksRef <- newIORef ((Vector.empty, 0) :: (Vector ByteString, Int64))
     let send :: ByteString -> m ()
@@ -193,7 +192,7 @@ makeStreamBatchSender packetSizeLimit rateLimit options publish
             else do
               (chunks, _) <- readIORef chunksRef
               unless (Vector.null accChunks) $
-                makeStreamChunkSender packetSizeLimit rateLimit options chunks publish
+                makeStreamChunkSender packetSizeLimit options chunks publish
               atomicWriteIORef chunksRef (Vector.singleton chunk, size)
 
         done :: m ()
@@ -201,44 +200,42 @@ makeStreamBatchSender packetSizeLimit rateLimit options publish
           (accChunks, _) <- readIORef chunksRef
 
           unless (Vector.null accChunks) $
-            makeStreamChunkSender packetSizeLimit rateLimit options accChunks publish
+            makeStreamChunkSender packetSizeLimit options accChunks publish
 
           -- Send end of stream indicator
           atomicWriteIORef chunksRef (Vector.empty, 0)
-          makeStreamFinalSender packetSizeLimit rateLimit options publish
+          makeStreamFinalSender packetSizeLimit options publish
      in pure (send, done)
   | otherwise =
     let send :: ByteString -> m ()
         send chunk =
           let chunks :: Vector ByteString
               chunks = Vector.singleton chunk
-           in makeStreamChunkSender packetSizeLimit rateLimit options chunks publish
+           in makeStreamChunkSender packetSizeLimit options chunks publish
 
         done :: m ()
-        done = makeStreamFinalSender packetSizeLimit rateLimit options publish
+        done = makeStreamFinalSender packetSizeLimit options publish
      in pure (send, done)
 
 makeStreamChunkSender ::
   MonadUnliftIO m =>
   Word32 ->
-  Maybe Natural ->
   WireEncodeOptions ->
   Vector ByteString ->
   (ByteString -> m ()) ->
   m ()
-makeStreamChunkSender packetSizeLimit rateLimit options chunks publish = do
+makeStreamChunkSender packetSizeLimit options chunks publish = do
   let message :: ByteString
       message = wireEncodeStreamChunk options (Just chunks)
-   in Packet.makePacketSender packetSizeLimit rateLimit publish message
+   in Packet.makePacketSender packetSizeLimit publish message
 
 makeStreamFinalSender ::
   MonadUnliftIO m =>
   Word32 ->
-  Maybe Natural ->
   WireEncodeOptions ->
   (ByteString -> m ()) ->
   m ()
-makeStreamFinalSender packetSizeLimit rateLimit options publish = do
+makeStreamFinalSender packetSizeLimit options publish = do
   let message :: ByteString
       message = wireEncodeStreamChunk options Nothing
-   in Packet.makePacketSender packetSizeLimit rateLimit publish message
+   in Packet.makePacketSender packetSizeLimit publish message

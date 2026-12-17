@@ -95,7 +95,7 @@ primOneField recField = msgOneField recField . oneField recField
 primOptField :: RecordField -> Parser RawPrimitive a -> a -> Parser RawMessage a
 primOptField recField parse def = msgOneField recField (Decode.one parse def)
 
--- | Parses an 'Int' primitive encoded as a fixed-width 64-bit integer.
+-- | Parses an 'Int' primitive encoded as a zigzag varint (@sint64@).
 --
 -- @since 1.0.0
 sint :: Parser RawPrimitive Int

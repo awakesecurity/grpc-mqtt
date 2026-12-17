@@ -73,6 +73,9 @@ newTestService = Proto.testServiceServer testServiceHandlers
         , Proto.testServiceBatchClientStreamCall = handleClientStream
         , Proto.testServiceBatchServerStreamCall = handleServerStream
         , Proto.testServiceBatchBiDiStreamCall = handleBiDi
+        -- Compression Calls
+        , Proto.testServiceCompressClientStreamCall = handleCompressedClientStream
+        , Proto.testServiceCompressServerStreamCall = handleServerStream
         }
 
 ---------------------------------------------------------------------------------
@@ -105,6 +108,18 @@ handleClientNormal (ServerNormalRequest _ (Message.TwoInts x y)) =
       details :: StatusDetails
       details = fromString ("client normal: added ints " ++ show x ++ " & " ++ show y)
    in return (ServerNormalResponse response metadata StatusOk details)
+
+-- | Sums the lengths of the streamed replies. The replies must be large and
+-- compressible for their chunks to be compressed by zstandard.
+handleCompressedClientStream :: Handler 'ClientStreaming BiDiRequestReply OneInt
+handleCompressedClientStream (ServerReaderRequest _ recv) = loop 0
+  where
+    loop :: Int32 -> IO (ServerResponse 'ClientStreaming OneInt)
+    loop !n =
+      recv >>= \case
+        Left err -> return (ServerReaderResponse Nothing [] StatusUnknown (fromString (show err)))
+        Right Nothing -> return (ServerReaderResponse (Just (Message.OneInt n)) [] StatusOk (fromString ""))
+        Right (Just (Message.BiDiRequestReply reply)) -> loop (n + fromIntegral (length (toString reply)))
 
 handleClientStream :: Handler 'ClientStreaming Message.OneInt Message.OneInt
 handleClientStream (ServerReaderRequest _ recv) = loop 0

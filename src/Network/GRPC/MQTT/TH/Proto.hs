@@ -333,10 +333,6 @@ makeQualifiedId nm =
 
 --------------------------------------------------------------------------------
 
--- | Proto option to enable/disable batching in streams
-batchedStreamOptionIdent :: DotProtoIdentifier
-batchedStreamOptionIdent = DotProto.Single "hs_grpc_mqtt_batched_stream"
-
 forEachService ::
   Turtle.FilePath ->
   (String -> [(String, GRPCMethodType)] -> ExceptT CompileError Q a) ->

@@ -1,5 +1,7 @@
+{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- |
 -- Module      :  Network.GRPC.MQTT.RemoteClient
@@ -20,35 +22,40 @@ where
 
 ---------------------------------------------------------------------------------
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async qualified as Async
 
 import Control.Concurrent.TOrderedQueue
   ( Sequenced (..),
     TOrderedQueue,
-    writeTOrderedQueue,
   )
 
-import Control.Exception (bracket, throwIO)
+import Control.Exception (bracket, finally, throwIO, try)
 import Control.Exception.Safe (handleAny)
 
 import Control.Monad.Except (MonadError, throwError)
 import Control.Monad.IO.Unlift (withRunInIO)
 
-import Data.List (stripPrefix)
 import Data.Text qualified as Text
 import Data.Traversable (for)
 
 import Network.GRPC.LowLevel (GRPCIOError, StreamRecv, StreamSend)
 import Network.GRPC.LowLevel.Op (WritesDone)
 
-import Network.MQTT.Client
-  ( MQTTClient,
-    MessageCallback (SimpleCallback),
-    normalDisconnect,
-    waitForClient,
+import Network.MQTT
+  ( Client,
+    CloseReason (ClosedByUser),
+    ConnectionClosed (ConnectionClosed),
+    Payload (getPayload),
+    disconnect,
+    receive,
   )
-import Network.MQTT.Topic (Filter, Topic)
-import Network.MQTT.Topic qualified as Topic
+import Network.MQTT qualified as MQTT
+import Network.MQTT.Packet.Publish
+  ( PublishProperties (propCorrelationData, propResponseTopic),
+    defaultPublishProperties,
+  )
+import Network.MQTT.Topic.TH qualified as MQTT
 
 import Proto3.Suite qualified as Proto3
 
@@ -56,22 +63,27 @@ import Proto3.Wire.Decode qualified as Decode
 
 import Relude hiding (reader)
 
-import UnliftIO.Async (concurrently_)
+import StmContainers.Map qualified as StmMap
+
+import UnliftIO.Async (race_)
+import UnliftIO.Exception qualified as UnliftIO
 
 ---------------------------------------------------------------------------------
-
-import Control.Concurrent.TMap (TMap)
-import Control.Concurrent.TMap qualified as TMap
 
 import Network.GRPC.HighLevel.Extra (wireEncodeMetadataMap)
 
 import Network.GRPC.MQTT.Core
-  ( MQTTGRPCConfig (mqttMsgSizeLimit, _msgCB),
+  ( MQTTException (ConnectionLost),
+    MQTTGRPCConfig (mqttMsgSizeLimit),
     connectMQTT,
+    effectivePacketLimit,
     heartbeatPeriodSeconds,
+    isMQTT5,
+    makeRateLimiter,
     mkSequencedPublish,
     mqttPublishRateLimit,
-    readIndexFromProperties,
+    readSequenced,
+    serverMaxPacketSize,
     subscribeOrThrow,
   )
 
@@ -87,31 +99,36 @@ import Network.GRPC.MQTT.Message.Request qualified as Request
 import Network.GRPC.MQTT.Message.Response qualified as Response
 import Network.GRPC.MQTT.Message.Stream qualified as Stream
 
-import Network.GRPC.MQTT.Option (ProtoOptions)
 
 import Network.GRPC.MQTT.RemoteClient.Session
   ( Session,
-    SessionConfig
-      ( SessionConfig,
-        cfgLogger,
-        cfgMsgSize,
-        cfgPublisher,
-        cfgRateLimit
-      ),
-    SessionHandle (hdlHeartbeat, hdlRqtQueue, hdlThread),
+    SessionConfig (..),
+    SessionHandle (hdlHeartbeat, hdlRqtQueue),
     SessionTopic (topicBase, topicSid),
     askMethod,
     askMethodTopic,
+    deliverToSession,
     fromRqtTopic,
     newWatchdogIO,
     runSessionIO,
-    withSession,
+    terminateSession,
   )
 import Network.GRPC.MQTT.RemoteClient.Session qualified as Session
 
+import Network.GRPC.MQTT.RateLimit (RateLimiter)
+
 import Network.GRPC.MQTT.Serial (WireDecodeOptions, WireEncodeOptions)
 import Network.GRPC.MQTT.Serial qualified as Serial
-import Network.GRPC.MQTT.Topic (Topic (unTopic), makeControlFilter, makeRequestFilter, makeResponseTopic)
+import Network.GRPC.MQTT.Topic
+  ( TopicLevel (getTopicLevel),
+    Topic,
+    makeControlFilter,
+    isClientResponseTopic,
+    makeRequestFilter,
+    makeResponseTopic,
+    renderTopicName,
+    topicUnder,
+  )
 import Network.GRPC.MQTT.Types (ClientHandler (..), MethodMap, RemoteResult (..))
 
 import Network.GRPC.MQTT.Wrapping qualified as Wrapping
@@ -122,6 +139,9 @@ import Proto.Mqtt qualified as Proto
 ---------------------------------------------------------------------------------
 
 -- | Run a client that handles incoming GRPC requests.
+--
+-- This returns once the MQTT connection is closed by this client, and throws
+-- 'ConnectionLost' if the connection is closed for any other reason.
 runRemoteClient ::
   -- | Logger for the client
   RemoteClientLogger ->
@@ -132,16 +152,16 @@ runRemoteClient ::
   -- | GRPC method handlers
   MethodMap ->
   IO ()
-runRemoteClient = runRemoteClientWithConnect connectMQTT normalDisconnect
+runRemoteClient = runRemoteClientWithConnect connectMQTT disconnect
 
 -- | Run a client that handles incoming GRPC requests. Unlike
 -- 'runRemoteClient', the caller can supply custom MQTT client
 -- initializer and finalizer functions.
 runRemoteClientWithConnect ::
   -- | Initialize an MQTT client
-  (MQTTGRPCConfig -> IO MQTTClient) ->
+  (MQTTGRPCConfig -> IO Client) ->
   -- | Disconnect an MQTT client
-  (MQTTClient -> IO ()) ->
+  (Client -> IO ()) ->
   -- | Logger for the client
   RemoteClientLogger ->
   -- | MQTT configuration
@@ -151,58 +171,95 @@ runRemoteClientWithConnect ::
   -- | GRPC method handlers
   MethodMap ->
   IO ()
-runRemoteClientWithConnect connect disconnect rcLogger@RemoteClientLogger{logger} cfg baseTopic methods = do
-  sessions <- TMap.emptyIO
-  handleConnect sessions \client -> do
+runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logger} cfg baseTopic methods = do
+  sessions <- StmMap.newIO
+  limiter <- makeRateLimiter (mqttPublishRateLimit cfg)
+  shutdown <- newEmptyTMVarIO
+  -- Sessions still running when the receive loop ends are told to stop, so
+  -- that no handler runs after this client has returned.
+  bracket (connect cfg) disconnect' \client -> do
+    packetMax <- serverMaxPacketSize client
+    let gateway :: Gateway
+        gateway = Gateway{gwSessions = sessions, gwLimiter = limiter, gwPacketMax = packetMax, gwShutdown = shutdown}
     subRemoteClient client baseTopic
-    waitForClient client
+    receiveLoop gateway client `finally` atomically (void (tryPutTMVar shutdown ()))
   where
-    handleConnect :: TMap Topic SessionHandle -> (MQTTClient -> IO ()) -> IO ()
-    handleConnect sessions =
-      let cfgGateway :: MQTTGRPCConfig
-          cfgGateway = cfg{_msgCB = handleGateway sessions}
-       in bracket (connect cfgGateway) disconnect
+    -- Receives each message and passes it to 'handleGateway', until the
+    -- connection closes. This is the only thread that receives from the
+    -- client, so 'handleGateway' must never block.
+    receiveLoop :: Gateway -> Client -> IO ()
+    receiveLoop gateway client =
+      try (receive client) >>= \case
+        Left (ConnectionClosed ClosedByUser) -> pure ()
+        Left (ConnectionClosed reason) -> throwIO (ConnectionLost reason)
+        Right message -> do
+          handleGateway gateway client message
+          receiveLoop gateway client
 
-    handleGateway :: TMap Topic SessionHandle -> MessageCallback
-    handleGateway sessions =
-      SimpleCallback \client topic msg props -> do
-        handleAny handleError do
-          case fromRqtTopic baseTopic topic of
-            Nothing -> case stripPrefix (Topic.split baseTopic) (Topic.split topic) of
-              Just ["grpc", "session", sessionId, "control"] ->
-                atomically (TMap.lookup sessionId sessions) >>= \case
-                  Nothing ->
-                    let logmsg :: Text
-                        logmsg = "Recieved control for non-existent session: " <> Topic.unTopic sessionId
-                     in Logger.logErr logger logmsg
-                  Just sessionHandle -> do
-                    handleControlMessage (Session.useSessionId sessionId rcLogger) sessionHandle msg
-              _ ->
-                -- TODO: FIXME: handle parse errors with a RemoteError response along
-                -- with the following log message.
-                let logmsg :: Text
-                    logmsg = "Failed to parse topic: " <> Topic.unTopic topic
-                 in Logger.logErr logger logmsg
-            Just topics ->
-              when (topicBase topics == baseTopic) do
-                let sessionKey = topicSid topics
-                let msglim = mqttMsgSizeLimit cfg
-                let rateLimit = mqttPublishRateLimit cfg
-                let responseTopic = makeResponseTopic (topicBase topics) (topicSid topics)
-                publisher <- mkSequencedPublish client responseTopic
-                let config = SessionConfig sessions (Session.useSessionId sessionKey rcLogger) topics msglim rateLimit methods publisher
+    handleGateway :: Gateway -> Client -> MQTT.Message Topic PublishProperties -> IO ()
+    handleGateway gateway client message = do
+      let topic = MQTT.messageTopic message
+      let msg = getPayload (MQTT.messagePayload message)
+      let props = MQTT.messageProperties message
+      handleAny handleError do
+        case fromRqtTopic baseTopic topic of
+          Nothing -> case topicUnder baseTopic topic of
+            Just [MQTT.topic|grpc/session/+sessionId/control|] ->
+              atomically (StmMap.lookup (makeResponseTopic baseTopic sessionId) (gwSessions gateway)) >>= \case
+                Nothing ->
+                  let logmsg :: Text
+                      logmsg = "Recieved control for non-existent session: " <> getTopicLevel sessionId
+                   in Logger.logErr logger logmsg
+                Just sessionHandle -> do
+                  handleControlMessage (Session.useSessionId sessionId rcLogger) sessionHandle msg
+            _ ->
+              -- TODO: FIXME: handle parse errors with a RemoteError response along
+              -- with the following log message.
+              let logmsg :: Text
+                  logmsg = "Failed to parse topic: " <> renderTopicName topic
+               in Logger.logErr logger logmsg
+          -- 'fromRqtTopic' only parses topics under the base topic.
+          Just topics -> do
+            (responseTopic, responseProperties) <-
+              responseRoute client props (makeResponseTopic (topicBase topics) (topicSid topics))
+            publisher <- mkSequencedPublish client (gwLimiter gateway) responseTopic responseProperties
+            let config =
+                  SessionConfig
+                    { cfgSessions = gwSessions gateway
+                    , cfgLogger = Session.useSessionId (topicSid topics) rcLogger
+                    , cfgTopics = topics
+                    , cfgMsgSize =
+                        effectivePacketLimit (gwPacketMax gateway) (mqttMsgSizeLimit cfg) responseTopic responseProperties
+                    , cfgMethods = methods
+                    , cfgPublisher = publisher
+                    , cfgShutdown = gwShutdown gateway
+                    }
 
-                sessionHandle <- atomically (TMap.lookup sessionKey sessions)
+            let packet :: Sequenced ByteString
+                packet = readSequenced props msg
 
-                let index = readIndexFromProperties props
-                let session :: Session ()
-                    session = case sessionHandle of
-                      Just handle -> liftIO do
-                        atomically (writeTOrderedQueue (hdlRqtQueue handle) (Sequenced index (toStrict msg)))
-                      Nothing -> withSession \handle -> liftIO do
-                        atomically (writeTOrderedQueue (hdlRqtQueue handle) (Sequenced index (toStrict msg)))
-                        handleNewSession config handle
-                 in runSessionIO session config
+            runSessionIO (deliverToSession packet (liftIO . handleNewSession config)) config
+
+    -- The topic to publish a session's responses to, and the properties to
+    -- publish them with, given the properties of a request message and the
+    -- session's own response topic.
+    --
+    -- An MQTT 5.0 client names a Response Topic in its requests, and tells its
+    -- sessions apart by the Correlation Data that the responses copy from the
+    -- request. A Response Topic is only used if it is a client response topic
+    -- of this remote client's base topic, so that a request cannot direct
+    -- responses to any other topic. Requests without one, such as those of an
+    -- MQTT 3.1.1 client, are answered on the session's own response topic.
+    responseRoute :: Client -> PublishProperties -> Topic -> IO (Topic, PublishProperties)
+    responseRoute client props sessionTopic
+      | isMQTT5 client
+      , Just requested <- propResponseTopic props =
+          if isClientResponseTopic baseTopic requested
+            then pure (requested, defaultPublishProperties{propCorrelationData = propCorrelationData props})
+            else do
+              Logger.logWarn logger ("Ignored a response topic outside of the base topic: " <> renderTopicName requested)
+              pure (sessionTopic, defaultPublishProperties)
+      | otherwise = pure (sessionTopic, defaultPublishProperties)
 
     handleError :: SomeException -> IO ()
     handleError err = do
@@ -210,11 +267,21 @@ runRemoteClientWithConnect connect disconnect rcLogger@RemoteClientLogger{logger
       let errmsg = "caught exception: " ++ displayException err
       Logger.logErr logger (Text.pack (prefix ++ errmsg))
 
-subRemoteClient :: MQTTClient -> Topic -> IO ()
-subRemoteClient client baseTopic = do
-  let rqts :: Filter = makeRequestFilter baseTopic
-      ctrl :: Filter = makeControlFilter baseTopic
-   in subscribeOrThrow client [rqts, ctrl]
+-- | The state shared by the receive loop and the sessions it starts.
+data Gateway = Gateway
+  { -- | The live sessions, keyed by response topic.
+    gwSessions :: StmMap.Map Topic SessionHandle
+  , -- | The publish rate limiter shared by the sessions' publishes.
+    gwLimiter :: Maybe RateLimiter
+  , -- | The broker's Maximum Packet Size, see 'serverMaxPacketSize'.
+    gwPacketMax :: Maybe Word32
+  , -- | Filled when the receive loop ends, to stop every session.
+    gwShutdown :: TMVar ()
+  }
+
+subRemoteClient :: Client -> Topic -> IO ()
+subRemoteClient client baseTopic =
+  subscribeOrThrow client (makeRequestFilter baseTopic :| [makeControlFilter baseTopic])
 
 ---------------------------------------------------------------------------------
 
@@ -233,15 +300,16 @@ handleNewSession config handle = handleWithHeartbeat
       newWatchdogIO period'sec (hdlHeartbeat handle)
       Logger.logWarn (logger (cfgLogger config)) "Watchdog timed out"
 
--- | Handles AuxControl signals from the "/control" topic
-handleControlMessage :: RemoteClientLogger -> SessionHandle -> LByteString -> IO ()
+-- | Handles AuxControl signals from the "/control" topic. This runs on the
+-- thread that receives MQTT messages, so it must not block.
+handleControlMessage :: RemoteClientLogger -> SessionHandle -> ByteString -> IO ()
 handleControlMessage RemoteClientLogger{logger} handle msg =
   let result :: Either Decode.ParseError AuxControlMessage
-      result = Proto3.fromByteString (toStrict msg)
+      result = Proto3.fromByteString msg
    in case result of
         Right AuxMessageTerminate -> do
           Logger.logInfo logger "Received terminate message"
-          Async.cancel (hdlThread handle)
+          atomically (terminateSession handle)
         Right AuxMessageAlive -> do
           Logger.logDebug logger "Received heartbeat message"
           atomically do
@@ -268,15 +336,15 @@ handleRequest handle = do
       let decodeOptions = Serial.makeClientDecodeOptions options
 
       method <- askMethodTopic
-      Session.logRequest (unTopic method) request
+      Session.logRequest (renderTopicName method) request
 
-      dispatchClientHandler \case
+      reportHandlerFailure encodeOptions $ dispatchClientHandler \case
         ClientUnaryHandler k -> do
           result <- liftIO (k message timeout metadata)
           publishClientResponse encodeOptions result
         ClientClientStreamHandler k -> do
           result <- withRunInIO \runIO -> do
-            let sender = makeClientStreamSender queue options
+            let sender = makeClientStreamSender queue encodeOptions decodeOptions
             k timeout metadata (runIO . sender)
           publishClientResponse encodeOptions result
         ClientServerStreamHandler k -> do
@@ -292,8 +360,22 @@ handleRequest handle = do
                 publishPackets (toStrict $ wireEncodeMetadataMap ms)
                 let reader = makeServerStreamReader encodeOptions recv
                     sender = makeServerStreamSender queue encodeOptions decodeOptions send done
-                 in concurrently_ sender reader
+                 in -- The call ends when the server's stream does, even if
+                    -- the client has not ended its own stream: the sender
+                    -- would otherwise wait for it forever.
+                    race_ (sender >> liftIO (forever (threadDelay maxBound))) reader
           publishClientResponse encodeOptions result
+
+-- | Runs a request's handler. If it throws a synchronous exception, the
+-- exception is published to the client as a 'RemoteError' and then rethrown,
+-- so that the client does not wait for a response until its timeout.
+reportHandlerFailure :: WireEncodeOptions -> Session () -> Session ()
+reportHandlerFailure options action =
+  action `UnliftIO.catchAny` \err -> do
+    -- A failure to publish the error must not replace the handler's exception.
+    UnliftIO.handleAny (\_ -> pure ()) do
+      publishRemoteError options (Wrapping.remoteError (toLText (displayException err)))
+    UnliftIO.throwIO err
 
 dispatchClientHandler :: (ClientHandler -> Session ()) -> Session ()
 dispatchClientHandler k = do
@@ -303,7 +385,7 @@ dispatchClientHandler k = do
     onError :: Session ()
     onError = do
       mthTopic <- askMethodTopic
-      Session.logError "made request to unknown RPC" (Topic.unTopic mthTopic)
+      Session.logError "made request to unknown RPC" (renderTopicName mthTopic)
       -- When a non-existent 'ClientHandler' is requested, this remote error
       -- is sent bad reporting:
       --   1. That gRPC a call error occured.
@@ -311,7 +393,7 @@ dispatchClientHandler k = do
       --   3. A gRPC status code 12 for an "unimplemented" call as per gRPC status
       --      code docs: https://grpc.github.io/grpc/core/md_doc_statuscodes.html
       let etype = Proto3.Enumerated (Right Proto.RErrorIOGRPCCallError)
-          ecall = fromStrict ("/" <> Topic.unTopic mthTopic)
+          ecall = fromStrict ("/" <> renderTopicName mthTopic)
           extra = Just (Proto.RemoteErrorExtraStatusCode 12)
        in publishRemoteError
             Serial.defaultEncodeOptions
@@ -326,21 +408,19 @@ publishClientResponse ::
 publishClientResponse options result = do
   publisher <- asks cfgPublisher
   packetSizeLimit <- asks cfgMsgSize
-  rateLimit <- asks cfgRateLimit
 
   Session.logResponse result
 
-  Response.makeResponseSender publisher packetSizeLimit rateLimit options result
+  Response.makeResponseSender publisher packetSizeLimit options result
 
 publishPackets :: ByteString -> Session ()
 publishPackets message = do
   publish <- asks cfgPublisher
   packetSizeLimit <- asks cfgMsgSize
-  rateLimit <- asks cfgRateLimit
 
   Session.logDebug "publishing message as packets" (show message)
 
-  Packet.makePacketSender packetSizeLimit rateLimit (liftIO . publish) message
+  Packet.makePacketSender packetSizeLimit (liftIO . publish) message
 
 publishGRPCIOError :: WireEncodeOptions -> GRPCIOError -> Session ()
 publishGRPCIOError options err =
@@ -355,11 +435,10 @@ publishRemoteError options err = do
   let response = Proto.WrappedResponse $ Just $ Proto.WrappedResponseOrErrorError err
   publisher <- asks cfgPublisher
   packetSizeLimit <- asks cfgMsgSize
-  rateLimit <- asks cfgRateLimit
 
   Session.logError "publishing remote error as packets" (show response)
 
-  Response.makeErrorResponseSender publisher packetSizeLimit rateLimit options err
+  Response.makeErrorResponseSender publisher packetSizeLimit options err
 
 ---------------------------------------------------------------------------------
 
@@ -426,8 +505,7 @@ makeServerStreamReader options recv = do
     makeStreamSender = do
       publish <- asks cfgPublisher
       packetSizeLimit <- asks cfgMsgSize
-      rateLimit <- asks cfgRateLimit
-      Stream.makeStreamBatchSender packetSizeLimit rateLimit options \chunk -> do
+      Stream.makeStreamBatchSender packetSizeLimit options \chunk -> do
         Session.logDebug "publish server stream chunk as bytes" (show chunk)
         liftIO (publish chunk)
 
@@ -455,14 +533,15 @@ makeClientStreamReader queue options = do
             Left err -> throwError (Message.toRemoteError err)
             Right rx -> pure rx
 
+-- | The client's chunks are decoded with the options of the client's request
+-- (its client-side compression level), which is what 'handleRequest' passes.
 makeClientStreamSender ::
   TOrderedQueue ByteString ->
-  ProtoOptions ->
+  WireEncodeOptions ->
+  WireDecodeOptions ->
   StreamSend ByteString ->
   Session ()
-makeClientStreamSender queue options sender = do
-  let encodeOptions = Serial.makeRemoteEncodeOptions options
-  let decodeOptions = Serial.makeRemoteDecodeOptions options
+makeClientStreamSender queue encodeOptions decodeOptions sender = do
   reader <- makeClientStreamReader queue decodeOptions
   fix \loop ->
     runExceptT reader >>= \case

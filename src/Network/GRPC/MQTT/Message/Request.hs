@@ -341,11 +341,10 @@ makeRequestReader queue = do
 makeRequestSender ::
   MonadUnliftIO m =>
   Word32 ->
-  Maybe Natural ->
   (ByteString -> m ()) ->
   (Request ByteString -> m ())
-makeRequestSender packetSizeLimit rateLimit publish x =
+makeRequestSender packetSizeLimit publish x =
   -- TODO: explain 'Serial.defaultEncodeOptions'
   let message :: ByteString
       message = wireWrapRequest' x
-   in Packet.makePacketSender packetSizeLimit rateLimit publish message
+   in Packet.makePacketSender packetSizeLimit publish message

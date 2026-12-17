@@ -35,6 +35,7 @@ import Relude hiding (reader)
 --------------------------------------------------------------------------------
 
 import Network.GRPC.MQTT.Message.Packet qualified as Packet
+import Network.GRPC.MQTT.Message.Sequenced (maxSequenceSize)
 
 import Data.ByteString qualified as ByteString
 import Proto3.Wire.Decode (ParseError)
@@ -44,6 +45,8 @@ import Data.Time.Clock (diffUTCTime, getCurrentTime, nominalDiffTimeToSeconds)
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Test.Network.GRPC.MQTT.Message.Utils (mkSequencedSend)
+
+import Network.GRPC.MQTT.RateLimit qualified as RateLimit
 
 --------------------------------------------------------------------------------
 
@@ -83,7 +86,7 @@ propPacketHandle = property do
   indexedSend <- mkSequencedSend queue
 
   let sender :: ByteString -> IO ()
-      sender = Packet.makePacketSender maxsize Nothing indexedSend
+      sender = Packet.makePacketSender maxsize indexedSend
 
   ((), result) <- Hedgehog.evalIO do
     concurrently (sender message) (runExceptT reader)
@@ -97,7 +100,7 @@ propPacketHandleOrder = property do
   queue <- Hedgehog.evalIO newTOrderedQueueIO
 
   let maxPayloadSize :: Word32
-      maxPayloadSize = max 1 (maxsize - Packet.minPacketSize)
+      maxPayloadSize = max 1 (maxsize - min maxsize (Packet.minPacketSize + maxSequenceSize))
 
   let nPackets :: Word32
       nPackets = max 1 (quotInf (fromIntegral $ ByteString.length message) maxPayloadSize)
@@ -141,7 +144,7 @@ propPacketMaxSize = property do
   queue <- Hedgehog.evalIO newTQueueIO
 
   let sender :: ByteString -> IO ()
-      sender = Packet.makePacketSender maxsize Nothing (atomically . writeTQueue queue)
+      sender = Packet.makePacketSender maxsize (atomically . writeTQueue queue)
 
   packets <- Hedgehog.evalIO do
     sender message
@@ -167,9 +170,14 @@ propPacketRateLimit = Hedgehog.withTests 20 $ property do
       reader = Packet.makePacketReader queue
 
   indexedSend <- mkSequencedSend queue
+  limiter <- Hedgehog.evalIO (RateLimit.newRateLimiter rateLimit)
 
+  -- Every packet, including a message that fits in one packet, passes the
+  -- limiter.
   let sender :: ByteString -> IO ()
-      sender = Packet.makePacketSender maxsize (Just rateLimit) indexedSend
+      sender = Packet.makePacketSender maxsize \packet -> do
+        RateLimit.acquireRateLimit limiter (ByteString.length packet)
+        indexedSend packet
 
   (result, sendTime) <- Hedgehog.evalIO $ do
     t1 <- getCurrentTime
@@ -180,6 +188,10 @@ propPacketRateLimit = Hedgehog.withTests 20 $ property do
 
   Right message === result
 
+  -- The first packet is admitted at once, so only the bytes beyond one packet
+  -- must wait for the rate.
+  let freeBytes :: Int
+      freeBytes = max 0 (messageLength - fromIntegral maxsize)
   let minTime :: Pico
-      minTime = MkFixed $ 1_000_000_000_000 * (fromIntegral messageLength `div` fromIntegral rateLimit)
+      minTime = MkFixed $ 1_000_000_000_000 * (fromIntegral freeBytes `div` fromIntegral rateLimit)
   Hedgehog.diff sendTime (>=) minTime

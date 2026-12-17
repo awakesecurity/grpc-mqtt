@@ -64,7 +64,7 @@ propRequestHandle = property do
   indexedSend <- mkSequencedSend queue
 
   let sender :: Request ByteString -> IO ()
-      sender = Request.makeRequestSender maxsize Nothing indexedSend
+      sender = Request.makeRequestSender maxsize indexedSend
 
   ((), result) <- Hedgehog.evalIO do
     concurrently (sender request) (runExceptT reader)

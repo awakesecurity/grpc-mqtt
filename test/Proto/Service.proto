@@ -40,4 +40,14 @@ service TestService {
   rpc BatchBiDiStreamCall(stream BiDiRequestReply) returns (stream BiDiRequestReply) {
     option (haskell.grpc.mqtt.batched_stream) = true;
   }
+
+  /* Client streaming with only the client-side compression level set */
+  rpc CompressClientStreamCall(stream BiDiRequestReply) returns (OneInt) {
+    option (haskell.grpc.mqtt.client_clevel) = CLEVEL_3;
+  }
+
+  /* Server streaming with only the server-side compression level set */
+  rpc CompressServerStreamCall(StreamRequest) returns (stream StreamReply) {
+    option (haskell.grpc.mqtt.server_clevel) = CLEVEL_3;
+  }
 }

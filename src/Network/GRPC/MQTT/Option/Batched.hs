@@ -27,7 +27,7 @@
 -- == Protobuf Options
 --
 -- In @*.proto@ files, 'Batched' options are represented as booleans. Batching
--- is toggled for a streaming RPC by setting @hs_grpc_mqtt_batched_stream@
+-- is toggled for a streaming RPC by setting @haskell.grpc.mqtt.batched_stream@
 -- option in a RPC. By default, streams are unbatched.
 --
 -- @

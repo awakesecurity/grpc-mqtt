@@ -35,6 +35,7 @@ import Relude hiding (reader)
 --------------------------------------------------------------------------------
 
 import Network.GRPC.MQTT.Message.Packet qualified as Packet
+import Network.GRPC.MQTT.Message.Sequenced (maxSequenceSize)
 
 import Data.ByteString qualified as ByteString
 import Proto3.Wire.Decode (ParseError)
@@ -99,7 +100,7 @@ propPacketHandleOrder = property do
   queue <- Hedgehog.evalIO newTOrderedQueueIO
 
   let maxPayloadSize :: Word32
-      maxPayloadSize = max 1 (maxsize - Packet.minPacketSize)
+      maxPayloadSize = max 1 (maxsize - min maxsize (Packet.minPacketSize + maxSequenceSize))
 
   let nPackets :: Word32
       nPackets = max 1 (quotInf (fromIntegral $ ByteString.length message) maxPayloadSize)

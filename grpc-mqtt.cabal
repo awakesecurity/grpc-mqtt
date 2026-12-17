@@ -87,6 +87,7 @@ library
     Network.GRPC.MQTT.Message.AuxControl
     Network.GRPC.MQTT.Message.Packet
     Network.GRPC.MQTT.Message.Request
+    Network.GRPC.MQTT.Message.Sequenced
     Network.GRPC.MQTT.Message.Response
     Network.GRPC.MQTT.Message.Stream
     Network.GRPC.MQTT.Message.TH

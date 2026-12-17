@@ -36,7 +36,7 @@ data Sequenced a = Sequenced
   { idx :: !SequenceId
   , val :: !a
   }
-  deriving stock (Show)
+  deriving stock (Show, Functor, Foldable, Traversable)
 
 instance Eq (Sequenced a) where
   (==) = (==) `on` idx

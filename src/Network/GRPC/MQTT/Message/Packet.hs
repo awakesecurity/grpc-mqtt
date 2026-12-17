@@ -56,6 +56,8 @@ import Data.ByteString qualified as ByteString
 import Data.Data (Data)
 import Data.Map.Strict qualified as Map
 
+import Network.GRPC.MQTT.Message.Sequenced (maxSequenceSize)
+
 import Proto3.Wire.Decode (ParseError, Parser, RawMessage)
 import Proto3.Wire.Decode qualified as Decode
 import Proto3.Wire.Encode (MessageBuilder)
@@ -91,6 +93,10 @@ data Packet msg = Packet
 -- Packet - Wire Format - Encoding ----------------------------------------------
 
 -- | Encodes 'Packet' message in the wire binary format.
+--
+-- Field 4 of the message is not a field of 'Packet'. It is the sequence number
+-- of a packet that is published as a 'Network.GRPC.MQTT.Message.Sequenced.Sequenced'
+-- message, and is skipped by 'wireParsePacket'.
 --
 -- @since 1.0.0
 wireWrapPacket :: Packet ByteString -> LByteString
@@ -210,6 +216,10 @@ maxPacketSize = 256 * 2 ^ (20 :: Int) - 128 * 2 ^ (10 :: Int)
 -- | Construct a packetized message sender given the maximum size for each
 -- packet payload (in bytes) and a MQTT publish function.
 --
+-- Each packet handed to the publish function is at least 'maxSequenceSize'
+-- bytes under the maximum, which leaves room for its sequence number, see
+-- 'Network.GRPC.MQTT.Message.Sequenced.wireWrapSequenced'.
+--
 -- Rate limiting is the job of the publish function, see
 -- 'Network.GRPC.MQTT.RateLimit'. Every packet goes through it, including the
 -- single packet of a message that fits in one packet.
@@ -245,7 +255,11 @@ makePacketSender packetSizeLimit publish message = do
             next
   where
     maxPayloadSize :: Word32
-    maxPayloadSize = max (packetSizeLimit - minPacketSize) 1
+    maxPayloadSize = max (packetSizeLimit - min packetSizeLimit packetOverhead) 1
+
+    -- The bytes of a packet other than its payload, and its sequence number.
+    packetOverhead :: Word32
+    packetOverhead = minPacketSize + maxSequenceSize
 
     njobs :: Word32
     njobs = quotInf (fromIntegral $ ByteString.length message) maxPayloadSize

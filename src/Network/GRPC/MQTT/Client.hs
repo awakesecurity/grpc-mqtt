@@ -44,11 +44,11 @@ import Control.Exception
 import Control.Exception.Safe (handleAny)
 
 import Control.Concurrent.Async (Async)
+import Control.Concurrent.MVar (modifyMVar_)
 import Control.Concurrent.Async qualified as Async
 
 import Control.Concurrent.TOrderedQueue
-  ( Sequenced (..),
-    TOrderedQueue,
+  ( TOrderedQueue,
     newTOrderedQueueIO,
     writeTOrderedQueue,
   )
@@ -60,6 +60,7 @@ import Crypto.Nonce qualified as Nonce
 
 import Data.ByteString qualified as ByteString
 import Data.Map qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as Text
 
 import Network.GRPC.HighLevel
@@ -79,11 +80,16 @@ import Network.GRPC.MQTT.Core
   ( MQTTException (ConnectionLost),
     MQTTGRPCConfig (mqttMsgSizeLimit, mqttPublishRateLimit),
     connectMQTT,
+    effectivePacketLimit,
+    expiringAfter,
     heartbeatPeriodSeconds,
+    isMQTT5,
     makeRateLimiter,
     mkSequencedPublish,
     publishOrThrow,
-    readIndexFromProperties,
+    readSequenced,
+    serverMaxPacketSize,
+    subscribeOrThrow,
     withSubscription,
   )
 import Network.GRPC.MQTT.Logging (Logger, logDebug, logErr)
@@ -92,11 +98,14 @@ import Network.MQTT
     CloseReason (ClosedByUser),
     ConnectionClosed (ConnectionClosed),
     Payload (getPayload),
-    PublishProperties,
     disconnect,
     receive,
   )
 import Network.MQTT qualified as MQTT
+import Network.MQTT.Packet.Publish
+  ( PublishProperties (propCorrelationData, propResponseTopic),
+    defaultPublishProperties,
+  )
 import Network.MQTT.Topic.TH qualified as MQTT
 
 import Proto3.Suite (Enumerated (Enumerated), HasDefault, Message)
@@ -132,12 +141,13 @@ import Network.GRPC.MQTT.RateLimit (RateLimiter)
 import Network.GRPC.MQTT.Serial qualified as Serial
 
 import Network.GRPC.MQTT.Topic
-  ( TopicLevel,
+  ( TopicLevel (getTopicLevel),
     Topic,
     exactFilter,
     textToTopicLevel,
     mkTopicName,
     renderTopicName,
+    topicLast,
   )
 import Network.GRPC.MQTT.Topic qualified as Topic
 import Network.GRPC.MQTT.Types
@@ -167,14 +177,24 @@ import Proto.Mqtt (RemoteError)
 data MQTTGRPCClient = MQTTGRPCClient
   { -- | The MQTT client
     mqttClient :: Client
-  , -- | 'TQueue' for passing MQTT messages back to calling thread
-    responseQueues :: IORef (Map Topic (TOrderedQueue ByteString))
+  , -- | The queues that pass MQTT messages back to the calling threads, by the
+    -- session ID of each request in flight.
+    responseQueues :: IORef (Map Text (TOrderedQueue ByteString))
+  , -- | The topic level that names this client in its response topics, see
+    -- 'Topic.makeClientResponseTopic'. Only used with MQTT 5.0.
+    clientLevel :: TopicLevel
+  , -- | The response topics this client has subscribed to, one for each base
+    -- topic it has made a request to. Only used with MQTT 5.0, where a
+    -- subscription is kept for as long as the client is connected.
+    responseSubscriptions :: MVar (Set Topic)
   , -- | Random number generator for generating session IDs
     rng :: Nonce.Generator
   , -- | Logging
     mqttLogger :: Logger
   , -- | Maximum size for an MQTT message in bytes
     msgSizeLimit :: Int64
+  , -- | The broker's Maximum Packet Size, see 'serverMaxPacketSize'.
+    serverPacketLimit :: Maybe Word32
   , -- | Limits the rate of publishing data in bytes per second. Shared by
     -- every request made through this client.
     rateLimiter :: Maybe RateLimiter
@@ -213,20 +233,40 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
   handle handleMQTTException $ guardConnection dispatcher $ do
     sessionId <- makeSessionIdTopic rng
 
-    -- Topics
-    let responseTopic = Topic.makeResponseTopic baseTopic sessionId
-    let controlTopic = Topic.makeControlTopic baseTopic sessionId
+    let timeout = requestTimeout request
 
-    withResponseQueue responseQueues responseTopic \responseQueue -> do
+    -- Topics
+    --
+    -- With MQTT 5.0 the responses of every session arrive on one topic, which
+    -- each request names as its Response Topic, and carry the session ID as
+    -- their Correlation Data. The broker drops a request that it has not
+    -- delivered when the request times out.
+    let useMQTT5 = isMQTT5 mqttClient
+    let responseTopic
+          | useMQTT5 = Topic.makeClientResponseTopic baseTopic clientLevel
+          | otherwise = Topic.makeResponseTopic baseTopic sessionId
+    let controlTopic = Topic.makeControlTopic baseTopic sessionId
+    let requestProperties
+          | useMQTT5 =
+              expiringAfter
+                timeout
+                defaultPublishProperties
+                  { propResponseTopic = Just responseTopic
+                  , propCorrelationData = Just (encodeUtf8 (getTopicLevel sessionId))
+                  }
+          | otherwise = defaultPublishProperties
+
+    withResponseQueue responseQueues (getTopicLevel sessionId) \responseQueue -> do
       -- Message options
       let encodeOptions = Serial.makeClientEncodeOptions options
       let decodeOptions = Serial.makeRemoteDecodeOptions options
-      let timeout = requestTimeout request
-      let packetSizeLimit = fromIntegral msgSizeLimit
 
       requestTopic <- makeMethodRequestTopic baseTopic sessionId nmMethod
 
-      publish <- mkSequencedPublish mqttClient rateLimiter requestTopic
+      let packetSizeLimit =
+            effectivePacketLimit serverPacketLimit (fromIntegral msgSizeLimit) requestTopic requestProperties
+
+      publish <- mkSequencedPublish mqttClient rateLimiter requestTopic requestProperties
 
       (publishToStream, publishToStreamCompleted) <-
         Stream.makeStreamBatchSender packetSizeLimit encodeOptions \message -> do
@@ -241,7 +281,7 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
              in publishToStream message $> Right ()
 
       -- Subscribe to response topic
-      withSubscription mqttClient (exactFilter responseTopic :| []) $ do
+      withResponseSubscription useMQTT5 responseTopic $ do
         -- Process request
         -- Heartbeats cover the upload as well as the response. The server
         -- cancels a session that has gone quiet, so a request that takes longer
@@ -340,12 +380,36 @@ mqttRequest MQTTGRPCClient{..} baseTopic nmMethod options request = do
     drainStream :: ExceptT RemoteError IO (Maybe ByteString) -> ExceptT RemoteError IO ()
     drainStream reader = reader >>= maybe (pure ()) (const (drainStream reader))
 
+    -- Subscribes to the response topic for the action. With MQTT 5.0 the
+    -- topic is the same for every request to its base topic, so the first of
+    -- them subscribes and the subscription is kept. Otherwise the topic is the
+    -- session's own, and the subscription ends with the action.
+    withResponseSubscription :: Bool -> Topic -> IO a -> IO a
+    withResponseSubscription useMQTT5 responseTopic action
+      | useMQTT5 = do
+          modifyMVar_ responseSubscriptions \subscribed ->
+            if Set.member responseTopic subscribed
+              then pure subscribed
+              else do
+                subscribeOrThrow mqttClient (exactFilter responseTopic :| [])
+                pure (Set.insert responseTopic subscribed)
+          action
+      | otherwise = withSubscription mqttClient (exactFilter responseTopic :| []) action
+
     publishControl :: Topic -> AuxControl -> IO ()
     publishControl ctrlTopic ctrl = do
       logDebug mqttLogger $ "Publishing control message " <> show ctrl <> " to topic: " <> renderTopicName ctrlTopic
       let encoded :: ByteString
           encoded = toStrict (Proto3.toLazyByteString (AuxControlMessage (Enumerated (Right ctrl))))
-       in publishOrThrow mqttClient ctrlTopic encoded []
+       in publishOrThrow mqttClient ctrlTopic encoded (controlProperties ctrl)
+
+    -- A heartbeat is of no use once the remote client's watchdog has given up
+    -- on the session, so with MQTT 5.0 the broker drops one that it has not
+    -- delivered by then.
+    controlProperties :: AuxControl -> PublishProperties
+    controlProperties = \case
+      AuxControlAlive -> expiringAfter (round (3 * heartbeatPeriodSeconds)) defaultPublishProperties
+      _ -> defaultPublishProperties
 
     handleMQTTException :: MQTTException -> IO (MQTTResult streamtype response)
     handleMQTTException e = do
@@ -369,24 +433,24 @@ guardConnection dispatcher action =
       | isJust (fromException @Async.AsyncCancelled err) -> throwIO (ConnectionLost ClosedByUser)
       | otherwise -> throwIO err
 
--- | Creates a response queue, registers it under the given response topic for
+-- | Creates a response queue, registers it under the given session ID for
 -- the duration of the inner action, and removes it afterwards.
 --
--- @since 1.0.0
+-- @since 2.0.0
 withResponseQueue ::
-  IORef (Map Topic (TOrderedQueue ByteString)) ->
-  Topic ->
+  IORef (Map Text (TOrderedQueue ByteString)) ->
+  Text ->
   (TOrderedQueue ByteString -> IO a) ->
   IO a
-withResponseQueue queues topic k = do
+withResponseQueue queues sessionId k = do
   queue <- newTOrderedQueueIO
   bracket_ (insertQueue queue) deleteQueue (k queue)
   where
     insertQueue queue =
-      atomicModifyIORef' queues \cxs -> (Map.insert topic queue cxs, ())
+      atomicModifyIORef' queues \cxs -> (Map.insert sessionId queue cxs, ())
 
     deleteQueue =
-      atomicModifyIORef' queues \cxs -> (Map.delete topic cxs, ())
+      atomicModifyIORef' queues \cxs -> (Map.delete sessionId cxs, ())
 
 -- | Helper function to run an 'ExceptT RemoteError' action and convert any failure
 -- to an 'MQTTResult'
@@ -424,19 +488,25 @@ withControlSignals publishControlMsg =
 -- @since 1.0.0
 connectMQTTGRPC :: MonadIO io => Logger -> MQTTGRPCConfig -> io MQTTGRPCClient
 connectMQTTGRPC logger cfg = liftIO do
-  queues <- newIORef (Map.empty @Topic @(TOrderedQueue ByteString))
+  queues <- newIORef (Map.empty @Text @(TOrderedQueue ByteString))
   uuid <- Nonce.new
+  level <- makeSessionIdTopic uuid
+  subscriptions <- newMVar Set.empty
   limiter <- makeRateLimiter (mqttPublishRateLimit cfg)
 
   bracketOnError (connectMQTT cfg) disconnect \conn -> do
+    packetLimit <- serverMaxPacketSize conn
     thread <- Async.async (dispatchResponses logger conn queues)
     pure
       MQTTGRPCClient
         { mqttClient = conn
         , responseQueues = queues
+        , clientLevel = level
+        , responseSubscriptions = subscriptions
         , rng = uuid
         , mqttLogger = logger
         , msgSizeLimit = fromIntegral (mqttMsgSizeLimit cfg)
+        , serverPacketLimit = packetLimit
         , rateLimiter = limiter
         , dispatcher = thread
         }
@@ -450,12 +520,16 @@ disconnectMQTTGRPC client = liftIO do
   Async.cancel (dispatcher client)
 
 -- | Receives each message from the MQTT client and writes it to the response
--- queue registered for its topic, until the connection closes. Returns the
+-- queue registered for its session, until the connection closes. Returns the
 -- reason the connection closed.
+--
+-- The session ID of a message is its Correlation Data, which an MQTT 5.0
+-- remote client copies from the request. A message without any arrived on a
+-- session's own response topic, whose last level is the session ID.
 --
 -- This is the only thread that receives from the client, so it must never
 -- block: writing to a 'TOrderedQueue' does not.
-dispatchResponses :: Logger -> Client -> IORef (Map Topic (TOrderedQueue ByteString)) -> IO CloseReason
+dispatchResponses :: Logger -> Client -> IORef (Map Text (TOrderedQueue ByteString)) -> IO CloseReason
 dispatchResponses logger client queues = loop
   where
     loop :: IO CloseReason
@@ -475,15 +549,15 @@ dispatchResponses logger client queues = loop
       let topic = MQTT.messageTopic message
       let msg = getPayload (MQTT.messagePayload message)
       let props = MQTT.messageProperties message
+      let sessionId = maybe (getTopicLevel (topicLast topic)) decodeUtf8 (propCorrelationData props)
       cxs <- readIORef queues
-      case Map.lookup topic cxs of
+      case Map.lookup sessionId cxs of
         Nothing -> do
           logDebug logger $ "no such response topic: " <> renderTopicName topic
         Just chan -> do
           logDebug logger $ "clientMQTTHandler received message on topic: " <> renderTopicName topic
           logDebug logger $ " Raw: " <> decodeUtf8 msg
-          let index = readIndexFromProperties props
-          atomically $ writeTOrderedQueue chan (Sequenced index msg)
+          atomically $ writeTOrderedQueue chan (readSequenced props msg)
 
     onError :: SomeException -> IO ()
     onError err = logErr logger ("error dispatching MQTT response: " <> toText (displayException err))

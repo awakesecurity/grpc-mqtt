@@ -44,6 +44,28 @@ myMQTTConfig =
 
 Base topics are `TopicName`s, which can be written as string literals (`"my/base/topic"`) or parsed with `mkTopicName`.
 
+**MQTT 5.0**
+
+A Client or RemoteClient whose `protocolVersion` is `MQTT50`, the default, uses these features of MQTT 5.0. With
+`MQTT311` it uses none of them.
+
+- *Maximum Packet Size.* Messages are split so that each packet fits the Maximum Packet Size the broker announces, when
+  that allows less than `mqttMsgSizeLimit`.
+- *Message Expiry.* The broker drops a request that it has not delivered by the time the request times out, and a
+  heartbeat that it has not delivered within 30 seconds.
+- *Topic Aliases.* Topics are sent as Topic Aliases where the broker accepts them. `defaultMGConfig` offers the broker
+  16 aliases for the messages it sends; change `connectProps` to offer more or none.
+- *Response Topic and Correlation Data.* A Client subscribes once to one response topic for each base topic,
+  `<base>/grpc/response/<client>`, instead of subscribing and unsubscribing for every request. Each request names that
+  topic as its Response Topic and its session as the Correlation Data, which the RemoteClient copies to the responses.
+
+Packets are ordered by a sequence number in their payload, so ordering does not depend on the protocol version. With
+MQTT 5.0 the sequence number is also sent as the user property `i`, which is where grpc-mqtt 1.x reads it.
+
+An MQTT 5.0 RemoteClient serves Clients of either protocol version, and of grpc-mqtt 1.x. An MQTT 5.0 Client needs an
+MQTT 5.0 RemoteClient: a RemoteClient on MQTT 3.1.1 or grpc-mqtt 1.x cannot see the Response Topic, so its responses
+never reach the Client. Use `protocolVersion = MQTT311` for a Client of such a RemoteClient.
+
 **Client**
 
 A connection to the MQTT broker can be created and used via `withMQTTGRPCClient` by providing an `MQTTGRPCConfig`.

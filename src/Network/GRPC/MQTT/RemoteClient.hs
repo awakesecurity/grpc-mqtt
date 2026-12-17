@@ -47,11 +47,14 @@ import Network.MQTT
     CloseReason (ClosedByUser),
     ConnectionClosed (ConnectionClosed),
     Payload (getPayload),
-    PublishProperties,
     disconnect,
     receive,
   )
 import Network.MQTT qualified as MQTT
+import Network.MQTT.Packet.Publish
+  ( PublishProperties (propCorrelationData, propResponseTopic),
+    defaultPublishProperties,
+  )
 import Network.MQTT.Topic.TH qualified as MQTT
 
 import Proto3.Suite qualified as Proto3
@@ -73,11 +76,14 @@ import Network.GRPC.MQTT.Core
   ( MQTTException (ConnectionLost),
     MQTTGRPCConfig (mqttMsgSizeLimit),
     connectMQTT,
+    effectivePacketLimit,
     heartbeatPeriodSeconds,
+    isMQTT5,
     makeRateLimiter,
     mkSequencedPublish,
     mqttPublishRateLimit,
-    readIndexFromProperties,
+    readSequenced,
+    serverMaxPacketSize,
     subscribeOrThrow,
   )
 
@@ -117,6 +123,7 @@ import Network.GRPC.MQTT.Topic
   ( TopicLevel (getTopicLevel),
     Topic,
     makeControlFilter,
+    isClientResponseTopic,
     makeRequestFilter,
     makeResponseTopic,
     renderTopicName,
@@ -168,11 +175,12 @@ runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logge
   sessions <- StmMap.newIO
   limiter <- makeRateLimiter (mqttPublishRateLimit cfg)
   shutdown <- newEmptyTMVarIO
-  let gateway :: Gateway
-      gateway = Gateway{gwSessions = sessions, gwLimiter = limiter, gwShutdown = shutdown}
   -- Sessions still running when the receive loop ends are told to stop, so
   -- that no handler runs after this client has returned.
   bracket (connect cfg) disconnect' \client -> do
+    packetMax <- serverMaxPacketSize client
+    let gateway :: Gateway
+        gateway = Gateway{gwSessions = sessions, gwLimiter = limiter, gwPacketMax = packetMax, gwShutdown = shutdown}
     subRemoteClient client baseTopic
     receiveLoop gateway client `finally` atomically (void (tryPutTMVar shutdown ()))
   where
@@ -212,23 +220,46 @@ runRemoteClientWithConnect connect disconnect' rcLogger@RemoteClientLogger{logge
                in Logger.logErr logger logmsg
           -- 'fromRqtTopic' only parses topics under the base topic.
           Just topics -> do
-            let responseTopic = makeResponseTopic (topicBase topics) (topicSid topics)
-            publisher <- mkSequencedPublish client (gwLimiter gateway) responseTopic
+            (responseTopic, responseProperties) <-
+              responseRoute client props (makeResponseTopic (topicBase topics) (topicSid topics))
+            publisher <- mkSequencedPublish client (gwLimiter gateway) responseTopic responseProperties
             let config =
                   SessionConfig
                     { cfgSessions = gwSessions gateway
                     , cfgLogger = Session.useSessionId (topicSid topics) rcLogger
                     , cfgTopics = topics
-                    , cfgMsgSize = mqttMsgSizeLimit cfg
+                    , cfgMsgSize =
+                        effectivePacketLimit (gwPacketMax gateway) (mqttMsgSizeLimit cfg) responseTopic responseProperties
                     , cfgMethods = methods
                     , cfgPublisher = publisher
                     , cfgShutdown = gwShutdown gateway
                     }
 
             let packet :: Sequenced ByteString
-                packet = Sequenced (readIndexFromProperties props) msg
+                packet = readSequenced props msg
 
             runSessionIO (deliverToSession packet (liftIO . handleNewSession config)) config
+
+    -- The topic to publish a session's responses to, and the properties to
+    -- publish them with, given the properties of a request message and the
+    -- session's own response topic.
+    --
+    -- An MQTT 5.0 client names a Response Topic in its requests, and tells its
+    -- sessions apart by the Correlation Data that the responses copy from the
+    -- request. A Response Topic is only used if it is a client response topic
+    -- of this remote client's base topic, so that a request cannot direct
+    -- responses to any other topic. Requests without one, such as those of an
+    -- MQTT 3.1.1 client, are answered on the session's own response topic.
+    responseRoute :: Client -> PublishProperties -> Topic -> IO (Topic, PublishProperties)
+    responseRoute client props sessionTopic
+      | isMQTT5 client
+      , Just requested <- propResponseTopic props =
+          if isClientResponseTopic baseTopic requested
+            then pure (requested, defaultPublishProperties{propCorrelationData = propCorrelationData props})
+            else do
+              Logger.logWarn logger ("Ignored a response topic outside of the base topic: " <> renderTopicName requested)
+              pure (sessionTopic, defaultPublishProperties)
+      | otherwise = pure (sessionTopic, defaultPublishProperties)
 
     handleError :: SomeException -> IO ()
     handleError err = do
@@ -242,6 +273,8 @@ data Gateway = Gateway
     gwSessions :: StmMap.Map Topic SessionHandle
   , -- | The publish rate limiter shared by the sessions' publishes.
     gwLimiter :: Maybe RateLimiter
+  , -- | The broker's Maximum Packet Size, see 'serverMaxPacketSize'.
+    gwPacketMax :: Maybe Word32
   , -- | Filled when the receive loop ends, to stop every session.
     gwShutdown :: TMVar ()
   }

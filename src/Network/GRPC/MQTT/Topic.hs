@@ -22,6 +22,8 @@ module Network.GRPC.MQTT.Topic
     makeControlTopic,
     makeRequestTopic,
     makeResponseTopic,
+    makeClientResponseTopic,
+    isClientResponseTopic,
 
     -- * MQTT Filter Templates
     -- $mqtt-filter-templates
@@ -38,6 +40,7 @@ module Network.GRPC.MQTT.Topic
     renderTopicName,
     renderTopicFilter,
     exactFilter,
+    topicLast,
     TopicNameError (..),
   )
 where
@@ -56,6 +59,7 @@ import Network.MQTT.Topic
     renderTopicFilter,
     renderTopicName,
     stripTopicPrefix,
+    topicLast,
   )
 import Network.MQTT.Topic.TH qualified as MQTT
 
@@ -124,6 +128,34 @@ makeRequestTopic base sid svc rpc = base <> [MQTT.topic|grpc/request/+sid/+svc/+
 -- @since 1.0.0
 makeResponseTopic :: Topic -> TopicLevel -> Topic
 makeResponseTopic base sid = base <> [MQTT.topic|grpc/session/+sid|]
+
+-- | Constructs the topic that an MQTT 5.0 client receives the responses of all
+-- its sessions on, from the given base topic and the client's own level. The
+-- client names it as the Response Topic of each request, and tells the
+-- sessions apart by their Correlation Data.
+--
+-- >>> makeClientResponseTopic "base.topic" (TopicLevel "fA6L7xKY6_-qa7k3g3J7DZ-e")
+-- "base.topic/grpc/response/fA6L7xKY6_-qa7k3g3J7DZ-e"
+--
+-- @since 2.0.0
+makeClientResponseTopic :: Topic -> TopicLevel -> Topic
+makeClientResponseTopic base cid = base <> [MQTT.topic|grpc/response/+cid|]
+
+-- | @'isClientResponseTopic' base name@ tests if @name@ is a topic that
+-- 'makeClientResponseTopic' makes for @base@.
+--
+-- >>> isClientResponseTopic "base" "base/grpc/response/fA6L7xKY6_-qa7k3g3J7DZ-e"
+-- True
+--
+-- >>> isClientResponseTopic "base" "other/grpc/response/fA6L7xKY6_-qa7k3g3J7DZ-e"
+-- False
+--
+-- @since 2.0.0
+isClientResponseTopic :: Topic -> Topic -> Bool
+isClientResponseTopic base name =
+  case levelsOf <$> topicUnder base name of
+    Just [TopicLevel "grpc", TopicLevel "response", _] -> True
+    _ -> False
 
 -- MQTT Filters -----------------------------------------------------------------
 
